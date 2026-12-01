@@ -1783,7 +1783,12 @@ namespace nbp1 {
  * summation order, h = 0.001). Kernel wall drops from the SUM of the
  * ~29 serial evaluations to the SLOWEST single one. Bit-exact:
  * validated against the host fun() in the standalone harness. */
-extern "C" __global__ void nbCUDAPhase1FunBlockKernel(
+#if defined(__HIP__)
+#  define NB_P1_FLATTEN __attribute__((flatten))
+#else
+#  define NB_P1_FLATTEN
+#endif
+extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunBlockKernel(
     const double* __restrict__ xs, int n,
     nbp1::Dwarf c1, nbp1::Dwarf c2, double energy, int isDark,
     double* __restrict__ out)
@@ -1804,43 +1809,55 @@ extern "C" __global__ void nbCUDAPhase1FunBlockKernel(
     const int l = threadIdx.x;
     if (l < 29)
     {
-        double v = 0.0;
+        /* Pick this lane's (function, component, radius), then make ONE
+         * call. The radius expressions are exactly the CPU stencils'.
+         * A single call site lets NB_P1_FLATTEN inline the whole call
+         * tree: out of line, get_density/get_potential are ~20k
+         * instructions, and the AMDGPU compiler (ROCm 7.2, clang 21/22)
+         * relaxes their far branches through s[30:31] -- the return
+         * address -- without saving it. A lane that takes such a branch
+         * never returns and the kernel spins forever (seen with Plummer,
+         * NFW and General Hernquist dwarfs). Inlined, there is no return
+         * address to corrupt. */
+        const nbp1::Dwarf* m = &c1;
+        double r = ri;
+        int kind = -1;   /* 0 potential, 1 density, -1 unused lane */
         if (centered)
         {
             switch (l) {
                 /* pot c1 / c2, 1st-derivative points (p1..p4 order) */
-                case 0:  v = nbp1::get_potential(&c1, (ri - 2.0 * h)); break;
-                case 1:  v = nbp1::get_potential(&c1, (ri - h) );      break;
-                case 2:  v = nbp1::get_potential(&c1, (ri + 2.0 * h)); break;
-                case 3:  v = nbp1::get_potential(&c1, (ri + h));       break;
-                case 4:  v = nbp1::get_potential(&c2, (ri - 2.0 * h)); break;
-                case 5:  v = nbp1::get_potential(&c2, (ri - h) );      break;
-                case 6:  v = nbp1::get_potential(&c2, (ri + 2.0 * h)); break;
-                case 7:  v = nbp1::get_potential(&c2, (ri + h));       break;
+                case 0:  m = &c1; r = (ri - 2.0 * h); kind = 0; break;
+                case 1:  m = &c1; r = (ri - h); kind = 0; break;
+                case 2:  m = &c1; r = (ri + 2.0 * h); kind = 0; break;
+                case 3:  m = &c1; r = (ri + h); kind = 0; break;
+                case 4:  m = &c2; r = (ri - 2.0 * h); kind = 0; break;
+                case 5:  m = &c2; r = (ri - h); kind = 0; break;
+                case 6:  m = &c2; r = (ri + 2.0 * h); kind = 0; break;
+                case 7:  m = &c2; r = (ri + h); kind = 0; break;
                 /* pot c1 / c2, 2nd-derivative points (p1..p5 order) */
-                case 8:  v = nbp1::get_potential(&c1, (ri + 2.0 * h)); break;
-                case 9:  v = nbp1::get_potential(&c1, (ri + h));       break;
-                case 10: v = nbp1::get_potential(&c1, (ri));           break;
-                case 11: v = nbp1::get_potential(&c1, (ri - h));       break;
-                case 12: v = nbp1::get_potential(&c1, (ri - 2.0 * h)); break;
-                case 13: v = nbp1::get_potential(&c2, (ri + 2.0 * h)); break;
-                case 14: v = nbp1::get_potential(&c2, (ri + h));       break;
-                case 15: v = nbp1::get_potential(&c2, (ri));           break;
-                case 16: v = nbp1::get_potential(&c2, (ri - h));       break;
-                case 17: v = nbp1::get_potential(&c2, (ri - 2.0 * h)); break;
+                case 8:  m = &c1; r = (ri + 2.0 * h); kind = 0; break;
+                case 9:  m = &c1; r = (ri + h); kind = 0; break;
+                case 10: m = &c1; r = (ri); kind = 0; break;
+                case 11: m = &c1; r = (ri - h); kind = 0; break;
+                case 12: m = &c1; r = (ri - 2.0 * h); kind = 0; break;
+                case 13: m = &c2; r = (ri + 2.0 * h); kind = 0; break;
+                case 14: m = &c2; r = (ri + h); kind = 0; break;
+                case 15: m = &c2; r = (ri); kind = 0; break;
+                case 16: m = &c2; r = (ri - h); kind = 0; break;
+                case 17: m = &c2; r = (ri - 2.0 * h); kind = 0; break;
                 /* density (component per isDark), 1st then 2nd points */
-                case 18: v = nbp1::get_density(dc, (ri - 2.0 * h)); break;
-                case 19: v = nbp1::get_density(dc, (ri - h) );      break;
-                case 20: v = nbp1::get_density(dc, (ri + 2.0 * h)); break;
-                case 21: v = nbp1::get_density(dc, (ri + h));       break;
-                case 22: v = nbp1::get_density(dc, (ri + 2.0 * h)); break;
-                case 23: v = nbp1::get_density(dc, (ri + h));       break;
-                case 24: v = nbp1::get_density(dc, (ri));           break;
-                case 25: v = nbp1::get_density(dc, (ri - h));       break;
-                case 26: v = nbp1::get_density(dc, (ri - 2.0 * h)); break;
+                case 18: m = dc; r = (ri - 2.0 * h); kind = 1; break;
+                case 19: m = dc; r = (ri - h); kind = 1; break;
+                case 20: m = dc; r = (ri + 2.0 * h); kind = 1; break;
+                case 21: m = dc; r = (ri + h); kind = 1; break;
+                case 22: m = dc; r = (ri + 2.0 * h); kind = 1; break;
+                case 23: m = dc; r = (ri + h); kind = 1; break;
+                case 24: m = dc; r = (ri); kind = 1; break;
+                case 25: m = dc; r = (ri - h); kind = 1; break;
+                case 26: m = dc; r = (ri - 2.0 * h); kind = 1; break;
                 /* potential at ri for the denominator */
-                case 27: v = nbp1::get_potential(&c1, ri); break;
-                case 28: v = nbp1::get_potential(&c2, ri); break;
+                case 27: m = &c1; r = ri; kind = 0; break;
+                case 28: m = &c2; r = ri; kind = 0; break;
             }
         }
         else
@@ -1849,27 +1866,30 @@ extern "C" __global__ void nbCUDAPhase1FunBlockKernel(
              * first_ and second_derivative probe the same five points, so
              * one evaluation per point serves both (pure functions). */
             switch (l) {
-                case 0:  v = nbp1::get_potential(&c1, ri);           break;
-                case 1:  v = nbp1::get_potential(&c1, ri + h);       break;
-                case 2:  v = nbp1::get_potential(&c1, ri + 2.0 * h); break;
-                case 3:  v = nbp1::get_potential(&c1, ri + 3.0 * h); break;
-                case 4:  v = nbp1::get_potential(&c1, ri + 4.0 * h); break;
-                case 5:  v = nbp1::get_potential(&c2, ri);           break;
-                case 6:  v = nbp1::get_potential(&c2, ri + h);       break;
-                case 7:  v = nbp1::get_potential(&c2, ri + 2.0 * h); break;
-                case 8:  v = nbp1::get_potential(&c2, ri + 3.0 * h); break;
-                case 9:  v = nbp1::get_potential(&c2, ri + 4.0 * h); break;
-                case 10: v = nbp1::get_density(dc, ri);           break;
-                case 11: v = nbp1::get_density(dc, ri + h);       break;
-                case 12: v = nbp1::get_density(dc, ri + 2.0 * h); break;
-                case 13: v = nbp1::get_density(dc, ri + 3.0 * h); break;
-                case 14: v = nbp1::get_density(dc, ri + 4.0 * h); break;
+                case 0:  m = &c1; r = ri; kind = 0; break;
+                case 1:  m = &c1; r = ri + h; kind = 0; break;
+                case 2:  m = &c1; r = ri + 2.0 * h; kind = 0; break;
+                case 3:  m = &c1; r = ri + 3.0 * h; kind = 0; break;
+                case 4:  m = &c1; r = ri + 4.0 * h; kind = 0; break;
+                case 5:  m = &c2; r = ri; kind = 0; break;
+                case 6:  m = &c2; r = ri + h; kind = 0; break;
+                case 7:  m = &c2; r = ri + 2.0 * h; kind = 0; break;
+                case 8:  m = &c2; r = ri + 3.0 * h; kind = 0; break;
+                case 9:  m = &c2; r = ri + 4.0 * h; kind = 0; break;
+                case 10: m = dc; r = ri; kind = 1; break;
+                case 11: m = dc; r = ri + h; kind = 1; break;
+                case 12: m = dc; r = ri + 2.0 * h; kind = 1; break;
+                case 13: m = dc; r = ri + 3.0 * h; kind = 1; break;
+                case 14: m = dc; r = ri + 4.0 * h; kind = 1; break;
                 /* potential at ri for the denominator */
-                case 27: v = nbp1::get_potential(&c1, ri); break;
-                case 28: v = nbp1::get_potential(&c2, ri); break;
-                default: break;
+                case 27: m = &c1; r = ri; kind = 0; break;
+                case 28: m = &c2; r = ri; kind = 0; break;
+                default:  break;
             }
         }
+        double v = 0.0;
+        if (kind == 0)      v = nbp1::get_potential(m, r);
+        else if (kind == 1) v = nbp1::get_density(m, r);
         ev[l] = v;
     }
     __syncthreads();
