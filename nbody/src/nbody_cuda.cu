@@ -1811,14 +1811,23 @@ extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunBlockKernel(
     {
         /* Pick this lane's (function, component, radius), then make ONE
          * call. The radius expressions are exactly the CPU stencils'.
-         * A single call site lets NB_P1_FLATTEN inline the whole call
-         * tree: out of line, get_density/get_potential are ~20k
-         * instructions, and the AMDGPU compiler (ROCm 7.2, clang 21/22)
-         * relaxes their far branches through s[30:31] -- the return
-         * address -- without saving it. A lane that takes such a branch
-         * never returns and the kernel spins forever (seen with Plummer,
-         * NFW and General Hernquist dwarfs). Inlined, there is no return
-         * address to corrupt. */
+         * A single call site lets NB_P1_FLATTEN inline get_potential and
+         * get_density into this kernel. Out of line, get_density is
+         * ~22k instructions on gfx1100-gfx1103, and the AMDGPU compiler
+         * (ROCm 7.2.1) relaxes its far branches through s[30:31] -- the
+         * return address -- without restoring it. A lane that takes such
+         * a branch never returns and the kernel spins forever (Plummer
+         * dwarfs, i.e. every 1.97 orbit-fitting task). Inlined, there is
+         * no return address to corrupt.
+         *
+         * clang's flatten is NOT recursive: it inlines this kernel's
+         * direct callees only. UpperIncompleteGammaFunc (called from the
+         * inlined get_potential) and the two get_potential calls made by
+         * nbp1::potential() in the diff == 0 fallback below stay out of
+         * line. They are below the short-branch range on every target
+         * today; tools/check_hip_longjump.py (run by build_hip.sh and
+         * build_hip_win.sh) fails the build if any out-of-line device
+         * function ever gets a long jump through its return address. */
         const nbp1::Dwarf* m = &c1;
         double r = ri;
         int kind = -1;   /* 0 potential, 1 density, -1 unused lane */
@@ -1943,6 +1952,13 @@ extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunBlockKernel(
     out[node] = dsqden_dpsisq * denominator;
 }
 
+/* Per-thread variant (one node per thread, calls nbp1::fun directly).
+ * Never launched by the app: it exists for tools/phase1_harness, which
+ * carries its own copy. It is compiled only on request because its many
+ * call sites keep get_density alive as an out-of-line function, which on
+ * gfx1100-gfx1103 is the function with the return-address-clobbering
+ * long jumps described above. */
+#if defined(NBODY_PHASE1_FUN_KERNEL)
 extern "C" __global__ void nbCUDAPhase1FunKernel(
     const double* __restrict__ xs, int n,
     nbp1::Dwarf c1, nbp1::Dwarf c2, double energy, int isDark,
@@ -1951,6 +1967,7 @@ extern "C" __global__ void nbCUDAPhase1FunKernel(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = nbp1::fun(xs[i], &c1, &c2, energy, isDark);
 }
+#endif /* NBODY_PHASE1_FUN_KERNEL */
 
 /* set from nbMain when the app runs with --use-gpu */
 extern "C" { int nbCUDAPhase1Enable = 0; }

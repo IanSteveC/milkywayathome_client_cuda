@@ -43,5 +43,19 @@ c++ -pthread -fopenmp /tmp/gen_dwarfs.o -o /tmp/gen_dwarfs \
 Validated 2026-10-14 at b5905f06: RX 9060 XT (gfx1200, ROCm 7.2) and Tesla V100 (sm_70,
 CUDA 12.9), 3240000 nodes each, 0 mismatches.
 
-The harness embeds the kernels by slicing them out of nbody_cuda.cu at
-generation time; regenerate test_fun.cu if the kernel boundaries move.
+Validated 2026-12-01 after the single-call-site / flatten change to the block kernel
+(PR #1): RX 6800 XT (gfx1030, ROCm 7.2.1, hipcc -O3) and Tesla V100 (sm_70, CUDA 12.9),
+3240000 nodes each, 0 mismatches.
+
+test_fun.cu carries its own copy of both kernels. The block kernel is sliced out of
+nbody_cuda.cu (from the "Block-per-node variant" comment to the "Per-thread variant"
+comment); re-slice it whenever that kernel changes. The per-thread kernel
+(nbCUDAPhase1FunKernel) lives only here: the app compiles its copy only with
+-DNBODY_PHASE1_FUN_KERNEL, because its many call sites keep nbp1::get_density alive as an
+out-of-line function.
+
+This harness runs on one card and cannot see layout-dependent compiler faults on other
+targets. For those, `tools/check_hip_longjump.py <code object or HIP binary>` disassembles
+every embedded AMD target and fails if an out-of-line device function contains a long jump
+through its return address (the 1.97 phase-1 hang on gfx1100-gfx1103). build_hip.sh and
+build_hip_win.sh run it on every build.
