@@ -21,7 +21,7 @@
 -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 -- -- -- -- -- -- -- -- -- -- -- -- STANDARD SETTINGS -- -- -- -- -- -- -- -- -- -- -- -- -- --
 -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
-nbodyMinVersion       = "1.95"      -- -- MINIMUM APP VERSION
+nbodyMinVersion       = "1.97"      -- -- MINIMUM APP VERSION
 
 run_null_potential    = false       -- -- NULL POTENTIAL SWITCH
 use_tree_code         = true        -- -- USE TREE CODE (NOT EXACT)
@@ -109,8 +109,8 @@ end
 -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 --component 1 and 2 for 2 component model. comp 1 should always be updated even for 1 component, as it is used to 
 --calculate dwarf-based softening length
-comp1 = Dwarf.plummer{mass = mass_l, scaleLength = rscale_l} -- Dwarf Options: plummer, nfw, general_hernquist, cored
-comp2 = Dwarf.plummer{mass = mass_d, scaleLength = rscale_d} -- Dwarf Options: plummer, nfw, general_hernquist, cored
+comp1 = Dwarf.plummer{mass = mass_l, scaleLength = rscale_l} -- Dwarf Options: plummer, nfw, general_hernquist, cored, king, einasto
+comp2 = Dwarf.plummer{mass = mass_d, scaleLength = rscale_d} -- Dwarf Options: plummer, nfw, general_hernquist, cored, king, einasto
 
 
 
@@ -153,7 +153,7 @@ max_soft_par          = 0.1         -- -- kpc, if switch above is turned on, use
 UseOldSofteningLength = 0           -- -- If 1, uses old softening length formula from v1.76 and earlier
                                     -- -- (this is only useful to compare with/match simulations 
                                     -- --  that were run before v1.80)
-CoulombLogarithm      = 0.470003629 -- -- (ln(1.6)) COULOMB LOGARITHM USED IN DYNAMICAL FRICTION
+CoulombLogarithm      = 15          -- -- ln(r/1.22*CoulombLogarithm) (Patel et al. 2020) COULOMB LOGARITHM USED IN DYNAMICAL FRICTION CALCULATION
 -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
 
 
@@ -206,30 +206,9 @@ TooManyTimesteps = 0
 
 function get_timestep()
     if(timestep_control) then
-      t = (evolveTime) / (Ntime_steps)
-    elseif(ModelComponents == 2) then
-
-        --Mass of a single dark matter sphere enclosed within light rscale
-        mass_enc_d = mass_d * (rscale_l)^3 * ( (rscale_l)^2 + (rscale_d)^2  )^(-3.0/2.0)
-
-        --Mass of a single light matter sphere enclosed within dark rscale
-        mass_enc_l = mass_l * (rscale_d)^3 * ( (rscale_l)^2 + (rscale_d)^2  )^(-3.0/2.0)
-
-        s1 = (rscale_l)^3 / (mass_enc_d + mass_l)
-        s2 = (rscale_d)^3 / (mass_enc_l + mass_d)
-        
-        --return the smaller time step
-        if(s1 < s2) then
-            s = s1
-        else
-            s = s2
-        end
-        
-        -- I did it this way so there was only one place to change the time step. 
-        t = (1.0 / 100.0) * ( pi_4_3 * s)^(1.0/2.0)
-        
-    else 
-        t = sqr(1.0 / 10.0) * sqrt((pi_4_3 * cube(rscale_l)) / (mass_l))
+        t = (evolveTime) / (Ntime_steps)
+    else
+        t = calculateTimestep(comp1, comp2)
     end
 
     if ((evolveTime/t > 150000 or t ~= t) and not timestep_control) then
@@ -245,18 +224,36 @@ function get_soft_par()
     --softening parameter only calculated based on dwarf,
     --so if manual bodies is turned on the calculated s.p. may be too large
     if (UseOldSofteningLength == 1) then
-        sp = calculateEps2(totalBodies, rscale_l, rscale_d, mass_l, mass_d)
+        sp_l, sp_cross, sp_d = calculateEps2(totalBodies, rscale_l, rscale_d, mass_l, mass_d)
     else
-        sp = calculateEps2Dwarf(comp1, totalLightBodies)
+        sp_l, sp_cross, sp_d = calculateEps2Dwarf(comp1, comp2, totalLightBodies, totalBodies)
     end
-    
-
-    if ((manual_bodies or use_max_soft_par) and (sp > max_soft_par^2)) then --dealing with s.p. squared
+    if ((manual_bodies or use_max_soft_par) and (sp_cross > max_soft_par^2)) then --dealing with softening parameter squared
         print("Using maximum softening parameter value of " .. tostring(max_soft_par) .. " kpc")
-        return max_soft_par^2
+        return {max_soft_par^2, max_soft_par^2, max_soft_par^2}
     else
-        return sp
+        return {sp_l, sp_cross, sp_d}
     end
+end
+
+function make_soft_par()
+    sp_output = get_soft_par()
+
+    -- eps2_index maps each real dwarf-structure type to its row/column in
+    -- the eps2 matrix below. Tree cells are not included (accounted for in C).
+    -- To support more than two components, add the new structure's type
+    -- number here and a matching row/column below.
+    eps2_index = {1, -1}
+    eps2_size  = #eps2_index
+
+    soft_array =
+    {
+        sp_output[1], sp_output[2],
+        sp_output[2], sp_output[3]
+    }
+    -- Here the softening length array can be manually changed if necessary.
+    -- Just make sure eps2_index/eps2_size (above) still match its shape.
+    return soft_array
 end
 
 -- A lot of this is hard-coded to the default values.
@@ -268,7 +265,9 @@ function makeContext()
       timeEvolve    = evolveTime,
       timeBack      = revOrbTime,
       timestep      = get_timestep(),
-      eps2          = get_soft_par(),
+      eps2          = make_soft_par(),
+      eps2_index    = eps2_index,
+      eps2_size     = eps2_size,
       b             = orbit_parameter_b,
       r             = orbit_parameter_r,
       vx            = orbit_parameter_vx,
@@ -335,8 +334,8 @@ function makeBodies(ctx, potential)
 	            potential   = potential,
 	            position    = lbrToCartesian(ctx, Vector.create(orbit_parameter_l, orbit_parameter_b, orbit_parameter_r)),
 	            velocity    = Vector.create(orbit_parameter_vx, orbit_parameter_vy, orbit_parameter_vz),
-	            LMCposition = Vector.create(-1.1, -41.1, -27.9),
-	            LMCvelocity = Vector.create(-57, -226, 221), 
+	            LMCposition = Vector.create(-0.52, -40.8, -26.5),
+	            LMCvelocity = Vector.create(-58.2, -231, 226), 
                     LMCfunction = LMC_function,
                     LMCmass     = LMC_Mass,
                     LMCscale    = LMC_scaleRadius,

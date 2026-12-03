@@ -276,12 +276,17 @@ struct NBodyCUDABuffers
 
     double* d_masses;      /* sized nbody (exact) or nNode+1 (tree) */
 
-    /* Per-index body type for v1.96 per-type softening. Sized like
-     * d_masses (nNode+1 in tree mode). Values: +1 light/baryon,
-     * -1 dark matter, 0 cell. Uploaded once with the bodies (cells
-     * left at 0). The force walk picks eps2[ index(type_p+type_q) ];
-     * a cell's 0 makes any pair involving it select the cross term. */
-    int*    d_types;
+    /* v1.97 per-type softening (mirrors CPU nbGravity / ctx->eps2).
+     * d_eps2idx: per-index softening row/column (Body.eps2Index), sized
+     * like d_masses; cells (index >= nbody) are -1 and are never looked
+     * up: any interaction with a cell uses eps2Min, as on the CPU.
+     * d_eps2: the eps2Size x eps2Size matrix, row-major as in ctx->eps2,
+     * allocated for NBODY_CUDA_EPS2_MAX_TYPES^2 entries. A pair (q, p)
+     * reads d_eps2[q * eps2Size + p] (q = source node, p = target). */
+    int*    d_eps2idx;
+    double* d_eps2;
+    int     eps2Size;
+    double  eps2Min;
 
     /* Tree-side buffers. NULL when not allocated. */
     double* d_minX;        /* per-SM bounding-box reduction scratch */
@@ -732,21 +737,23 @@ extern "C" NBodyStatus_int nbCUDABuffersAlloc(struct NBodyCUDABuffers** outBuffe
         return NBODY_CUDA_ERROR;
     }
 
-    /* d_types: int per index, sized like pos/mass. Zero-init so cells
-     * (and the unused tail) are 0; body types overwritten on upload. */
-    const size_t typeBytes = (nNode > 0)
-                           ? ((size_t) (nNode + 1) * sizeof(int))
-                           : ((size_t) nbody * sizeof(int));
-    err = cudaMalloc((void**) &b->d_types, typeBytes);
+    /* d_eps2idx: int per index, sized like pos/mass. All bytes 0xFF
+     * (-1) so cells and the unused tail are -1; body indices are
+     * overwritten on upload. d_eps2 is allocated by
+     * nbCUDABuffersSetSoftening once the matrix is known. */
+    const size_t idxBytes = (nNode > 0)
+                          ? ((size_t) (nNode + 1) * sizeof(int))
+                          : ((size_t) nbody * sizeof(int));
+    err = cudaMalloc((void**) &b->d_eps2idx, idxBytes);
     if (err != cudaSuccess)
     {
-        fprintf(stderr, NBODY_GPU_TAG " device allocation failed for d_types: %s\n",
+        fprintf(stderr, NBODY_GPU_TAG " device allocation failed for d_eps2idx: %s\n",
                 cudaGetErrorString(err));
         for (int i = 0; i < 10; ++i) { cudaFree(*specs[i].ptr); *specs[i].ptr = NULL; }
         free(b);
         return NBODY_CUDA_ERROR;
     }
-    cudaMemset(b->d_types, 0, typeBytes);
+    cudaMemset(b->d_eps2idx, 0xFF, idxBytes);
 
     *outBuffers = b;
     return NBODY_CUDA_SUCCESS;
@@ -976,7 +983,8 @@ extern "C" void nbCUDABuffersFree(struct NBodyCUDABuffers* buffers)
     if (buffers->d_accY)   cudaFree(buffers->d_accY);
     if (buffers->d_accZ)   cudaFree(buffers->d_accZ);
     if (buffers->d_masses) cudaFree(buffers->d_masses);
-    if (buffers->d_types)  cudaFree(buffers->d_types);
+    if (buffers->d_eps2idx) cudaFree(buffers->d_eps2idx);
+    if (buffers->d_eps2)    cudaFree(buffers->d_eps2);
     /* Tree buffers (NULL-safe). */
     if (buffers->d_minX) cudaFree(buffers->d_minX);
     if (buffers->d_minY) cudaFree(buffers->d_minY);
@@ -1030,7 +1038,7 @@ extern "C" NBodyStatus_int nbCUDABuffersUploadBodies(struct NBodyCUDABuffers* bu
                                                      const double* hVelY,
                                                      const double* hVelZ,
                                                      const double* hMasses,
-                                                     const int* hTypes,
+                                                     const int* hEps2Idx,
                                                      int nbody)
 {
     if (!buffers || nbody != buffers->nbody) return NBODY_CUDA_ERROR;
@@ -1043,10 +1051,40 @@ extern "C" NBodyStatus_int nbCUDABuffersUploadBodies(struct NBodyCUDABuffers* bu
     CUDA_CHECK(cudaMemcpy(buffers->d_velY, hVelY, bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(buffers->d_velZ, hVelZ, bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(buffers->d_masses, hMasses, bytes, cudaMemcpyHostToDevice));
-    /* Per-body type for per-type softening. Cells (index >= nbody)
-     * stay 0 from the zero-init in nbCUDABuffersAlloc. */
-    if (hTypes)
-        CUDA_CHECK(cudaMemcpy(buffers->d_types, hTypes, (size_t) nbody * sizeof(int), cudaMemcpyHostToDevice));
+    /* Per-body softening index (Body.eps2Index). Cells (index >= nbody)
+     * stay -1 from nbCUDABuffersAlloc. */
+    if (hEps2Idx)
+        CUDA_CHECK(cudaMemcpy(buffers->d_eps2idx, hEps2Idx, (size_t) nbody * sizeof(int), cudaMemcpyHostToDevice));
+    return NBODY_CUDA_SUCCESS;
+}
+
+/* Upload the softening matrix (ctx->eps2, eps2Size^2 entries, row-major)
+ * and ctx->eps2_min. Called on every nbInitCUDA, after the bodies. */
+extern "C" NBodyStatus_int nbCUDABuffersSetSoftening(struct NBodyCUDABuffers* buffers,
+                                                     const double* hEps2,
+                                                     int eps2Size,
+                                                     double eps2Min)
+{
+    if (!buffers || !hEps2 || eps2Size < 1 || eps2Size > NBODY_CUDA_EPS2_MAX_TYPES)
+        return NBODY_CUDA_ERROR;
+    if (!buffers->d_eps2)
+    {
+        const size_t capBytes = (size_t) NBODY_CUDA_EPS2_MAX_TYPES
+                              * NBODY_CUDA_EPS2_MAX_TYPES * sizeof(double);
+        cudaError_t err = cudaMalloc((void**) &buffers->d_eps2, capBytes);
+        if (err != cudaSuccess)
+        {
+            fprintf(stderr, NBODY_GPU_TAG " device allocation failed for d_eps2: %s\n",
+                    cudaGetErrorString(err));
+            buffers->d_eps2 = NULL;
+            return NBODY_CUDA_ERROR;
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(buffers->d_eps2, hEps2,
+                          (size_t) eps2Size * eps2Size * sizeof(double),
+                          cudaMemcpyHostToDevice));
+    buffers->eps2Size = eps2Size;
+    buffers->eps2Min  = eps2Min;
     return NBODY_CUDA_SUCCESS;
 }
 
@@ -1273,23 +1311,29 @@ extern "C" __global__ void nbCUDAForceExactKernel(const double* __restrict__ d_p
                                        const double* __restrict__ d_posY,
                                        const double* __restrict__ d_posZ,
                                        const double* __restrict__ d_masses,
-                                       const int* __restrict__ d_types,
+                                       const int* __restrict__ d_eps2idx,
                                        double* __restrict__ d_accX,
                                        double* __restrict__ d_accY,
                                        double* __restrict__ d_accZ,
                                        const int    nbody,
-                                       const double eps2_0,   /* LM-LM */
-                                       const double eps2_1,   /* cross */
-                                       const double eps2_2)   /* DM-DM */
+                                       const double* __restrict__ d_eps2,
+                                       const int    eps2Size,
+                                       const double eps2Min)
 {
     __shared__ double sxs[NBODY_CUDA_BLOCK];
     __shared__ double sys[NBODY_CUDA_BLOCK];
     __shared__ double szs[NBODY_CUDA_BLOCK];
     __shared__ double sms[NBODY_CUDA_BLOCK];
-    __shared__ int    sts[NBODY_CUDA_BLOCK];   /* source body types (v1.96) */
+    __shared__ int    sts[NBODY_CUDA_BLOCK];   /* source softening index (v1.97) */
+    __shared__ double s_eps2[NBODY_CUDA_EPS2_MAX_TYPES * NBODY_CUDA_EPS2_MAX_TYPES];
 
     const int tid  = threadIdx.x;
     const int gtid = blockIdx.x * blockDim.x + tid;
+
+    /* Softening matrix into shared memory; ordered before first use by
+     * the __syncthreads after the first tile load (nTiles >= 1). */
+    for (int t = tid; t < eps2Size * eps2Size; t += blockDim.x)
+        s_eps2[t] = d_eps2[t];
 
     /* Each thread targets one body i. Threads beyond nbody just
      * participate in cooperative loads (need full block to fill
@@ -1298,7 +1342,7 @@ extern "C" __global__ void nbCUDAForceExactKernel(const double* __restrict__ d_p
     const double px = active ? d_posX[gtid] : 0.0;
     const double py = active ? d_posY[gtid] : 0.0;
     const double pz = active ? d_posZ[gtid] : 0.0;
-    const int    tp = active ? d_types[gtid] : 0;
+    const int    tp = active ? d_eps2idx[gtid] : 0;   /* target softening index */
 
     double ax = 0.0;
     double ay = 0.0;
@@ -1322,7 +1366,7 @@ extern "C" __global__ void nbCUDAForceExactKernel(const double* __restrict__ d_p
             sys[tid] = d_posY[srcIdx];
             szs[tid] = d_posZ[srcIdx];
             sms[tid] = d_masses[srcIdx];
-            sts[tid] = d_types[srcIdx];
+            sts[tid] = d_eps2idx[srcIdx];
         }
         else
         {
@@ -1330,7 +1374,7 @@ extern "C" __global__ void nbCUDAForceExactKernel(const double* __restrict__ d_p
             sys[tid] = 0.0;
             szs[tid] = 0.0;
             sms[tid] = 0.0;
-            sts[tid] = 0;
+            sts[tid] = -1;   /* padding (mass 0): any positive eps2 gives exactly 0 */
         }
         __syncthreads();
 
@@ -1350,11 +1394,10 @@ extern "C" __global__ void nbCUDAForceExactKernel(const double* __restrict__ d_p
              *   acc.x += mor3 * dr.x  (separate mul+add, no FMA)
              * The OpenCL kernel used `mad()` (fused) and `1 mul + 1 div`
              * for rounding speed at the cost of CPU bit-equality. */
-            /* v1.96 per-type softening (mirrors CPU nbGravity_Exact). */
-            const int    s_eps = tp + sts[k];
-            const double eps2  = (s_eps == 2)  ? eps2_0
-                               : (s_eps == -2) ? eps2_2
-                                               : eps2_1;
+            /* v1.97 per-type softening, mirrors CPU nbGravity_Exact:
+             * eps2_array[b_index * eps2_size + p_index]. */
+            const int    sq   = sts[k];
+            const double eps2 = (sq < 0) ? eps2Min : s_eps2[sq * eps2Size + tp];
             const double rSq  = (dx*dx + dy*dy + dz*dz) + eps2;
             const double r    = sqrt(rSq);
             const double phii = sms[k] / r;
@@ -1377,12 +1420,9 @@ extern "C" __global__ void nbCUDAForceExactKernel(const double* __restrict__ d_p
 #endif /* !NBODY_CUDA_DRIVER_API (device code) */
 
 extern "C" NBodyStatus_int nbCUDALaunchForceExact(struct NBodyCUDABuffers* buffers,
-                                                  int nbody,
-                                                  double eps2_0,
-                                                  double eps2_1,
-                                                  double eps2_2)
+                                                  int nbody)
 {
-    if (!buffers || nbody != buffers->nbody || nbody <= 0)
+    if (!buffers || nbody != buffers->nbody || nbody <= 0 || !buffers->d_eps2)
     {
         return NBODY_CUDA_ERROR;
     }
@@ -1394,14 +1434,14 @@ extern "C" NBodyStatus_int nbCUDALaunchForceExact(struct NBodyCUDABuffers* buffe
                                             buffers->d_posY,
                                             buffers->d_posZ,
                                             buffers->d_masses,
-                                            buffers->d_types,
+                                            buffers->d_eps2idx,
                                             buffers->d_accX,
                                             buffers->d_accY,
                                             buffers->d_accZ,
                                             nbody,
-                                            eps2_0,
-                                            eps2_1,
-                                            eps2_2);
+                                            buffers->d_eps2,
+                                            buffers->eps2Size,
+                                            buffers->eps2Min);
 
     cudaError_t launchErr = cudaGetLastError();
     if (launchErr != cudaSuccess)
@@ -1743,7 +1783,12 @@ namespace nbp1 {
  * summation order, h = 0.001). Kernel wall drops from the SUM of the
  * ~29 serial evaluations to the SLOWEST single one. Bit-exact:
  * validated against the host fun() in the standalone harness. */
-extern "C" __global__ void nbCUDAPhase1FunBlockKernel(
+#if defined(__HIP__)
+#  define NB_P1_FLATTEN __attribute__((flatten))
+#else
+#  define NB_P1_FLATTEN
+#endif
+extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunBlockKernel(
     const double* __restrict__ xs, int n,
     nbp1::Dwarf c1, nbp1::Dwarf c2, double energy, int isDark,
     double* __restrict__ out)
@@ -1755,73 +1800,147 @@ extern "C" __global__ void nbCUDAPhase1FunBlockKernel(
     const nbp1::Dwarf* dc = isDark ? &c2 : &c1;
     __shared__ double ev[29];
 
+    /* v1.97 CPU stencils: centered 5-point when ri >= 2h, otherwise a
+     * forward 5-point stencil over (x, x+h, .., x+4h) so no probe goes
+     * negative (nbody_math_funcs.c first_derivative/second_derivative).
+     * ri is block-uniform, so this branch never diverges. */
+    const int centered = (ri >= 2.0 * h);
+
     const int l = threadIdx.x;
     if (l < 29)
     {
-        double v = 0.0;
-        switch (l) {
-            /* pot c1 / c2, 1st-derivative points (p1..p4 order) */
-            case 0:  v = nbp1::get_potential(&c1, (ri - 2.0 * h)); break;
-            case 1:  v = nbp1::get_potential(&c1, (ri - h) );      break;
-            case 2:  v = nbp1::get_potential(&c1, (ri + 2.0 * h)); break;
-            case 3:  v = nbp1::get_potential(&c1, (ri + h));       break;
-            case 4:  v = nbp1::get_potential(&c2, (ri - 2.0 * h)); break;
-            case 5:  v = nbp1::get_potential(&c2, (ri - h) );      break;
-            case 6:  v = nbp1::get_potential(&c2, (ri + 2.0 * h)); break;
-            case 7:  v = nbp1::get_potential(&c2, (ri + h));       break;
-            /* pot c1 / c2, 2nd-derivative points (p1..p5 order) */
-            case 8:  v = nbp1::get_potential(&c1, (ri + 2.0 * h)); break;
-            case 9:  v = nbp1::get_potential(&c1, (ri + h));       break;
-            case 10: v = nbp1::get_potential(&c1, (ri));           break;
-            case 11: v = nbp1::get_potential(&c1, (ri - h));       break;
-            case 12: v = nbp1::get_potential(&c1, (ri - 2.0 * h)); break;
-            case 13: v = nbp1::get_potential(&c2, (ri + 2.0 * h)); break;
-            case 14: v = nbp1::get_potential(&c2, (ri + h));       break;
-            case 15: v = nbp1::get_potential(&c2, (ri));           break;
-            case 16: v = nbp1::get_potential(&c2, (ri - h));       break;
-            case 17: v = nbp1::get_potential(&c2, (ri - 2.0 * h)); break;
-            /* density (component per isDark), 1st then 2nd points */
-            case 18: v = nbp1::get_density(dc, (ri - 2.0 * h)); break;
-            case 19: v = nbp1::get_density(dc, (ri - h) );      break;
-            case 20: v = nbp1::get_density(dc, (ri + 2.0 * h)); break;
-            case 21: v = nbp1::get_density(dc, (ri + h));       break;
-            case 22: v = nbp1::get_density(dc, (ri + 2.0 * h)); break;
-            case 23: v = nbp1::get_density(dc, (ri + h));       break;
-            case 24: v = nbp1::get_density(dc, (ri));           break;
-            case 25: v = nbp1::get_density(dc, (ri - h));       break;
-            case 26: v = nbp1::get_density(dc, (ri - 2.0 * h)); break;
-            /* potential at ri for the denominator */
-            case 27: v = nbp1::get_potential(&c1, ri); break;
-            case 28: v = nbp1::get_potential(&c2, ri); break;
+        /* Pick this lane's (function, component, radius), then make ONE
+         * call. The radius expressions are exactly the CPU stencils'.
+         * A single call site lets NB_P1_FLATTEN inline get_potential and
+         * get_density into this kernel. Out of line, get_density is
+         * ~22k instructions on gfx1100-gfx1103, and the AMDGPU compiler
+         * (ROCm 7.2.1) relaxes its far branches through s[30:31] -- the
+         * return address -- without restoring it. A lane that takes such
+         * a branch never returns and the kernel spins forever (Plummer
+         * dwarfs, i.e. every 1.97 orbit-fitting task). Inlined, there is
+         * no return address to corrupt.
+         *
+         * clang's flatten is NOT recursive: it inlines this kernel's
+         * direct callees only. UpperIncompleteGammaFunc (called from the
+         * inlined get_potential) and the two get_potential calls made by
+         * nbp1::potential() in the diff == 0 fallback below stay out of
+         * line. They are below the short-branch range on every target
+         * today; tools/check_hip_longjump.py (run by build_hip.sh and
+         * build_hip_win.sh) fails the build if any out-of-line device
+         * function ever gets a long jump through its return address. */
+        const nbp1::Dwarf* m = &c1;
+        double r = ri;
+        int kind = -1;   /* 0 potential, 1 density, -1 unused lane */
+        if (centered)
+        {
+            switch (l) {
+                /* pot c1 / c2, 1st-derivative points (p1..p4 order) */
+                case 0:  m = &c1; r = (ri - 2.0 * h); kind = 0; break;
+                case 1:  m = &c1; r = (ri - h); kind = 0; break;
+                case 2:  m = &c1; r = (ri + 2.0 * h); kind = 0; break;
+                case 3:  m = &c1; r = (ri + h); kind = 0; break;
+                case 4:  m = &c2; r = (ri - 2.0 * h); kind = 0; break;
+                case 5:  m = &c2; r = (ri - h); kind = 0; break;
+                case 6:  m = &c2; r = (ri + 2.0 * h); kind = 0; break;
+                case 7:  m = &c2; r = (ri + h); kind = 0; break;
+                /* pot c1 / c2, 2nd-derivative points (p1..p5 order) */
+                case 8:  m = &c1; r = (ri + 2.0 * h); kind = 0; break;
+                case 9:  m = &c1; r = (ri + h); kind = 0; break;
+                case 10: m = &c1; r = (ri); kind = 0; break;
+                case 11: m = &c1; r = (ri - h); kind = 0; break;
+                case 12: m = &c1; r = (ri - 2.0 * h); kind = 0; break;
+                case 13: m = &c2; r = (ri + 2.0 * h); kind = 0; break;
+                case 14: m = &c2; r = (ri + h); kind = 0; break;
+                case 15: m = &c2; r = (ri); kind = 0; break;
+                case 16: m = &c2; r = (ri - h); kind = 0; break;
+                case 17: m = &c2; r = (ri - 2.0 * h); kind = 0; break;
+                /* density (component per isDark), 1st then 2nd points */
+                case 18: m = dc; r = (ri - 2.0 * h); kind = 1; break;
+                case 19: m = dc; r = (ri - h); kind = 1; break;
+                case 20: m = dc; r = (ri + 2.0 * h); kind = 1; break;
+                case 21: m = dc; r = (ri + h); kind = 1; break;
+                case 22: m = dc; r = (ri + 2.0 * h); kind = 1; break;
+                case 23: m = dc; r = (ri + h); kind = 1; break;
+                case 24: m = dc; r = (ri); kind = 1; break;
+                case 25: m = dc; r = (ri - h); kind = 1; break;
+                case 26: m = dc; r = (ri - 2.0 * h); kind = 1; break;
+                /* potential at ri for the denominator */
+                case 27: m = &c1; r = ri; kind = 0; break;
+                case 28: m = &c2; r = ri; kind = 0; break;
+            }
         }
+        else
+        {
+            /* forward stencil: f0..f4 at x + k*h, k = 0..4. The CPU's
+             * first_ and second_derivative probe the same five points, so
+             * one evaluation per point serves both (pure functions). */
+            switch (l) {
+                case 0:  m = &c1; r = ri; kind = 0; break;
+                case 1:  m = &c1; r = ri + h; kind = 0; break;
+                case 2:  m = &c1; r = ri + 2.0 * h; kind = 0; break;
+                case 3:  m = &c1; r = ri + 3.0 * h; kind = 0; break;
+                case 4:  m = &c1; r = ri + 4.0 * h; kind = 0; break;
+                case 5:  m = &c2; r = ri; kind = 0; break;
+                case 6:  m = &c2; r = ri + h; kind = 0; break;
+                case 7:  m = &c2; r = ri + 2.0 * h; kind = 0; break;
+                case 8:  m = &c2; r = ri + 3.0 * h; kind = 0; break;
+                case 9:  m = &c2; r = ri + 4.0 * h; kind = 0; break;
+                case 10: m = dc; r = ri; kind = 1; break;
+                case 11: m = dc; r = ri + h; kind = 1; break;
+                case 12: m = dc; r = ri + 2.0 * h; kind = 1; break;
+                case 13: m = dc; r = ri + 3.0 * h; kind = 1; break;
+                case 14: m = dc; r = ri + 4.0 * h; kind = 1; break;
+                /* potential at ri for the denominator */
+                case 27: m = &c1; r = ri; kind = 0; break;
+                case 28: m = &c2; r = ri; kind = 0; break;
+                default:  break;
+            }
+        }
+        double v = 0.0;
+        if (kind == 0)      v = nbp1::get_potential(m, r);
+        else if (kind == 1) v = nbp1::get_density(m, r);
         ev[l] = v;
     }
     __syncthreads();
     if (l != 0) return;
 
     /* ---- combine: EXACT transcription of the CPU arithmetic ---- */
-    double p1, p2, p3, p4, p5, denom;
-    /* first_derivative(get_potential, ri, c1/c2) */
-    p1 = 1.0 * ev[0];  p2 = - 8.0 * ev[1];  p3 = - 1.0 * ev[2];  p4 = 8.0 * ev[3];
-    denom = ((double) 1.0 / (12.0 * h));
-    double fd1 = (p1 + p2 + p3 + p4) * denom;
-    p1 = 1.0 * ev[4];  p2 = - 8.0 * ev[5];  p3 = - 1.0 * ev[6];  p4 = 8.0 * ev[7];
-    double fd2 = (p1 + p2 + p3 + p4) * denom;
-    double first_deriv_psi = fd1 + fd2;
-    /* second_derivative(get_potential, ...) */
-    p1 = - 1.0 * ev[8];  p2 = 16.0 * ev[9];  p3 = -30.0 * ev[10]; p4 = 16.0 * ev[11]; p5 = - 1.0 * ev[12];
-    denom = ((double) 1.0 / (12.0 * h * h));
-    double sd1 = (p1 + p2 + p3 + p4 + p5) * denom;
-    p1 = - 1.0 * ev[13]; p2 = 16.0 * ev[14]; p3 = -30.0 * ev[15]; p4 = 16.0 * ev[16]; p5 = - 1.0 * ev[17];
-    double sd2 = (p1 + p2 + p3 + p4 + p5) * denom;
-    double second_deriv_psi = sd1 + sd2;
-    /* density derivatives (single component) */
-    p1 = 1.0 * ev[18]; p2 = - 8.0 * ev[19]; p3 = - 1.0 * ev[20]; p4 = 8.0 * ev[21];
-    denom = ((double) 1.0 / (12.0 * h));
-    double first_deriv_density = (p1 + p2 + p3 + p4) * denom;
-    p1 = - 1.0 * ev[22]; p2 = 16.0 * ev[23]; p3 = -30.0 * ev[24]; p4 = 16.0 * ev[25]; p5 = - 1.0 * ev[26];
-    denom = ((double) 1.0 / (12.0 * h * h));
-    double second_deriv_density = (p1 + p2 + p3 + p4 + p5) * denom;
+    double first_deriv_psi, second_deriv_psi, first_deriv_density, second_deriv_density;
+    if (centered)
+    {
+        double p1, p2, p3, p4, p5;
+        /* first_derivative(get_potential, ri, c1/c2): (p1+p2+p3+p4) * inv(12.0*h) */
+        p1 = 1.0 * ev[0];  p2 = - 8.0 * ev[1];  p3 = - 1.0 * ev[2];  p4 = 8.0 * ev[3];
+        double fd1 = (p1 + p2 + p3 + p4) * ((double) 1.0 / (12.0 * h));
+        p1 = 1.0 * ev[4];  p2 = - 8.0 * ev[5];  p3 = - 1.0 * ev[6];  p4 = 8.0 * ev[7];
+        double fd2 = (p1 + p2 + p3 + p4) * ((double) 1.0 / (12.0 * h));
+        first_deriv_psi = fd1 + fd2;
+        /* second_derivative(get_potential, ...): (p1+..+p5) * inv(12.0*h*h) */
+        p1 = - 1.0 * ev[8];  p2 = 16.0 * ev[9];  p3 = -30.0 * ev[10]; p4 = 16.0 * ev[11]; p5 = - 1.0 * ev[12];
+        double sd1 = (p1 + p2 + p3 + p4 + p5) * ((double) 1.0 / (12.0 * h * h));
+        p1 = - 1.0 * ev[13]; p2 = 16.0 * ev[14]; p3 = -30.0 * ev[15]; p4 = 16.0 * ev[16]; p5 = - 1.0 * ev[17];
+        double sd2 = (p1 + p2 + p3 + p4 + p5) * ((double) 1.0 / (12.0 * h * h));
+        second_deriv_psi = sd1 + sd2;
+        /* density derivatives (single component) */
+        p1 = 1.0 * ev[18]; p2 = - 8.0 * ev[19]; p3 = - 1.0 * ev[20]; p4 = 8.0 * ev[21];
+        first_deriv_density = (p1 + p2 + p3 + p4) * ((double) 1.0 / (12.0 * h));
+        p1 = - 1.0 * ev[22]; p2 = 16.0 * ev[23]; p3 = -30.0 * ev[24]; p4 = 16.0 * ev[25]; p5 = - 1.0 * ev[26];
+        second_deriv_density = (p1 + p2 + p3 + p4 + p5) * ((double) 1.0 / (12.0 * h * h));
+    }
+    else
+    {
+        /* forward stencils, same expressions as the CPU:
+         * 1st: (-25 f0 + 48 f1 - 36 f2 + 16 f3 - 3 f4) * inv(12h)
+         * 2nd: ( 35 f0 -104 f1 +114 f2 - 56 f3 +11 f4) * inv(12h^2) */
+        double fd1 = (-25.0 * ev[0] + 48.0 * ev[1] - 36.0 * ev[2] + 16.0 * ev[3] - 3.0 * ev[4]) * ((double) 1.0 / (12.0 * h));
+        double fd2 = (-25.0 * ev[5] + 48.0 * ev[6] - 36.0 * ev[7] + 16.0 * ev[8] - 3.0 * ev[9]) * ((double) 1.0 / (12.0 * h));
+        first_deriv_psi = fd1 + fd2;
+        double sd1 = (35.0 * ev[0] - 104.0 * ev[1] + 114.0 * ev[2] - 56.0 * ev[3] + 11.0 * ev[4]) * ((double) 1.0 / (12.0 * h * h));
+        double sd2 = (35.0 * ev[5] - 104.0 * ev[6] + 114.0 * ev[7] - 56.0 * ev[8] + 11.0 * ev[9]) * ((double) 1.0 / (12.0 * h * h));
+        second_deriv_psi = sd1 + sd2;
+        first_deriv_density  = (-25.0 * ev[10] + 48.0 * ev[11] - 36.0 * ev[12] + 16.0 * ev[13] - 3.0 * ev[14]) * ((double) 1.0 / (12.0 * h));
+        second_deriv_density = (35.0 * ev[10] - 104.0 * ev[11] + 114.0 * ev[12] - 56.0 * ev[13] + 11.0 * ev[14]) * ((double) 1.0 / (12.0 * h * h));
+    }
 
     if (first_deriv_psi == 0.0) first_deriv_psi = 1.0e-6;
     double dsqden_dpsisq = second_deriv_density * ((double) 1.0 / (first_deriv_psi))
@@ -1833,6 +1952,13 @@ extern "C" __global__ void nbCUDAPhase1FunBlockKernel(
     out[node] = dsqden_dpsisq * denominator;
 }
 
+/* Per-thread variant (one node per thread, calls nbp1::fun directly).
+ * Never launched by the app: it exists for tools/phase1_harness, which
+ * carries its own copy. It is compiled only on request because its many
+ * call sites keep get_density alive as an out-of-line function, which on
+ * gfx1100-gfx1103 is the function with the return-address-clobbering
+ * long jumps described above. */
+#if defined(NBODY_PHASE1_FUN_KERNEL)
 extern "C" __global__ void nbCUDAPhase1FunKernel(
     const double* __restrict__ xs, int n,
     nbp1::Dwarf c1, nbp1::Dwarf c2, double energy, int isDark,
@@ -1841,6 +1967,7 @@ extern "C" __global__ void nbCUDAPhase1FunKernel(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = nbp1::fun(xs[i], &c1, &c2, energy, isDark);
 }
+#endif /* NBODY_PHASE1_FUN_KERNEL */
 
 /* set from nbMain when the app runs with --use-gpu */
 extern "C" { int nbCUDAPhase1Enable = 0; }
@@ -3923,13 +4050,13 @@ void nbCUDAForceTreeKernel(
     const int* __restrict__ d_child,
     const double* __restrict__ d_critRadii,
     const double* __restrict__ d_cellPacked,    /* hot path uses this */
-    const int* __restrict__ d_types,            /* per-index body type (v1.96) */
+    const int* __restrict__ d_eps2idx,          /* per-index softening index (v1.97) */
     struct NBodyCUDATreeStatus* d_treeStatus,
     int    nbody,
     int    nNode,
-    double eps2_0,    /* per-type softening^2: LM-LM */
-    double eps2_1,    /* cross (and any pair involving a cell) */
-    double eps2_2,    /* DM-DM */
+    const double* __restrict__ d_eps2,          /* eps2Size^2 softening matrix */
+    int    eps2Size,
+    double eps2Min,   /* used for any interaction with a cell (CPU: ctx->eps2_min) */
     double timestep,
     int    useQuad,
     int    updateVel,
@@ -3944,6 +4071,7 @@ void nbCUDAForceTreeKernel(
     /* Single per-block scalars set by thread 0. */
     __shared__ unsigned int maxDepth;
     __shared__ double rootCritRadius;
+    __shared__ double s_eps2[NBODY_CUDA_EPS2_MAX_TYPES * NBODY_CUDA_EPS2_MAX_TYPES];
 
     /* (formerly per-warp child broadcast slots — now broadcast via
      * __shfl_sync register-to-register, which is faster than the
@@ -3982,6 +4110,9 @@ void nbCUDAForceTreeKernel(
             d_treeStatus->errorCode = (int) maxDepth;
         }
     }
+    /* Softening matrix into shared memory (ordered by the barrier below). */
+    for (int t = threadIdx.x; t < eps2Size * eps2Size; t += blockDim.x)
+        s_eps2[t] = d_eps2[t];
     __threadfence();
     __syncthreads();
 
@@ -4005,7 +4136,7 @@ void nbCUDAForceTreeKernel(
     /* Cached per-body values (only meaningful when k < nbody). */
     double px = 0.0, py = 0.0, pz = 0.0;
     int    i  = -1;
-    int    tp = 0;   /* this body's type (v1.96 per-type softening) */
+    int    tp = 0;   /* this body's softening index (v1.97, Body.eps2Index) */
 
     while (true)
     {
@@ -4024,7 +4155,7 @@ void nbCUDAForceTreeKernel(
             px = __ldg(&d_posX[i]);
             py = __ldg(&d_posY[i]);
             pz = __ldg(&d_posZ[i]);
-            tp = __ldg(&d_types[i]);
+            tp = __ldg(&d_eps2idx[i]);
         }
         else
         {
@@ -4162,14 +4293,13 @@ void nbCUDAForceTreeKernel(
                          * which differs from CPU's 2 div by ~1 ULP per cell
                          * visit. Compounds over thousands of cells per body
                          * per step over 64673 steps. */
-                        /* v1.96 per-type softening: pick LM-LM / cross /
-                         * DM-DM by the summed types of this body (tp) and
-                         * the visited node (d_types[n]; 0 for cells -> cross).
-                         * Mirrors CPU nbGravity: eps2_array[eps2_index]. */
-                        const int    s_eps = tp + d_types[n];
-                        const double eps2 = (s_eps == 2)  ? eps2_0
-                                          : (s_eps == -2) ? eps2_2
-                                                          : eps2_1;
+                        /* v1.97 per-type softening, mirrors CPU nbGravity:
+                         * a cell uses ctx->eps2_min; a body uses
+                         * eps2_array[q_index * eps2_size + p_index] with
+                         * q = visited node, p = this body (tp). */
+                        const double eps2 = isBody
+                                          ? s_eps2[__ldg(&d_eps2idx[n]) * eps2Size + tp]
+                                          : eps2Min;
                         rSq += eps2;
                         const double r    = sqrt(rSq);
                         const double phii = nm_loc / r;
@@ -4324,9 +4454,6 @@ void nbCUDAForceTreeKernel(
 extern "C" NBodyStatus_int nbCUDALaunchForceTree(struct NBodyCUDABuffers* buffers,
                                                  int nbody,
                                                  int nNode,
-                                                 double eps2_0,
-                                                 double eps2_1,
-                                                 double eps2_2,
                                                  double theta,
                                                  int useQuad,
                                                  int updateVel,
@@ -4345,6 +4472,7 @@ extern "C" NBodyStatus_int nbCUDALaunchForceTree(struct NBodyCUDABuffers* buffer
     }
     if (nbody <= 0 || nbody != buffers->nbody) return NBODY_CUDA_ERROR;
     if (useQuad && !buffers->d_quadXX) return NBODY_CUDA_ERROR;
+    if (!buffers->d_eps2) return NBODY_CUDA_ERROR;
 
     const int block = NBODY_CUDA_BLOCK;
     int       grid  = 2 * (buffers->numSMs > 0 ? buffers->numSMs : 1);
@@ -4366,13 +4494,13 @@ extern "C" NBodyStatus_int nbCUDALaunchForceTree(struct NBodyCUDABuffers* buffer
                                            buffers->d_child,
                                            buffers->d_critRadii,
                                            buffers->d_cellPacked,
-                                           buffers->d_types,
+                                           buffers->d_eps2idx,
                                            buffers->d_treeStatus,
                                            nbody,
                                            nNode,
-                                           eps2_0,
-                                           eps2_1,
-                                           eps2_2,
+                                           buffers->d_eps2,
+                                           buffers->eps2Size,
+                                           buffers->eps2Min,
                                            timestep,
                                            useQuad,
                                            updateVel,

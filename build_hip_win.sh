@@ -111,6 +111,12 @@ echo "[bin2c] embedded: $(stat -c%s "$B/gen/nbody_hip.co") bytes"
     --targets=hipv4-amdgcn-amd-amdhsa--gfx906 --output="$B/gen/nbody_hip_gfx906.elf" 2>/dev/null \
   && echo "[verify] gfx906 code object $("$ROCM_PATH/llvm/bin/llvm-readelf" -h "$B/gen/nbody_hip_gfx906.elf" | grep -E 'ABI Version' | tr -s ' ') (HIP_COV=$HIP_COV)"
 
+# ---------- 2b. device-code check: no long jump through a return address ----------
+# Same check as build_hip.sh (see tools/check_hip_longjump.py): every target
+# in the code object is disassembled; a faulty function fails the build
+# before the exe is linked.
+python3 "$SOURCE_DIR/tools/check_hip_longjump.py" --rocm "$ROCM_PATH" "$B/gen/nbody_hip.co"
+
 # ---------- 3. build ----------
 cmake --build "$B" -j "$JOBS" --target milkyway_nbody
 

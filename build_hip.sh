@@ -114,6 +114,13 @@ cmake --build . -j "$JOBS" --target milkyway_nbody
 
 BIN_PATH="$(realpath "$BUILD_DIR/bin/milkyway_nbody" 2>/dev/null || echo "$PWD/bin/milkyway_nbody")"
 
+# ---- device-code check: no long jump through a function's return address ----
+# The AMDGPU backend can relax a far branch in an out-of-line device function
+# through s[30:31] (its return address) without restoring it; the function
+# then never returns (1.97 phase-1 hang on gfx1100-gfx1103). Layout differs
+# per target, so every embedded target is disassembled. Fails the build.
+python3 "$SOURCE_DIR/tools/check_hip_longjump.py" --rocm "$ROCM_PATH" "$BIN_PATH"
+
 # ---- dist/: binary + the ROCm runtime libs that must ship with it ----
 # No static HIP runtime exists (unlike CUDA's cudart_static), so the
 # app depends on libamdhip64 & friends. Resolve the binary's actual

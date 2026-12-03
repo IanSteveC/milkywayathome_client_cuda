@@ -81,9 +81,20 @@ static void initW32TransactionalFunctions()
         return;
     }
 
-    __CreateTransaction = GetProcAddress(ktm32Lib, "CreateTransaction");
-    __CommitTransaction = GetProcAddress(ktm32Lib, "CommitTransaction");
-    __MoveFileTransacted = GetProcAddress(kernel32Lib, "MoveFileTransactedA");
+    __CreateTransaction = (HANDLE (WINAPI *)(LPSECURITY_ATTRIBUTES,
+                                             LPGUID,
+                                             DWORD,
+                                             DWORD,
+                                             DWORD,
+                                             DWORD,
+                                             LPWSTR)) GetProcAddress(ktm32Lib, "CreateTransaction");
+    __CommitTransaction = (BOOL (WINAPI *)(HANDLE)) GetProcAddress(ktm32Lib, "CommitTransaction");
+    __MoveFileTransacted = (BOOL (WINAPI *)(LPCTSTR,
+                                            LPCTSTR,
+                                            LPPROGRESS_ROUTINE,
+                                            LPVOID,
+                                            DWORD,
+                                            HANDLE)) GetProcAddress(kernel32Lib, "MoveFileTransactedA");
 
     transactionFuncsOK = (__CreateTransaction && __MoveFileTransacted && __CommitTransaction);
 
@@ -192,7 +203,17 @@ static int mw_boinc_rename(const char* old, const char* newf, int fallback)
 
 int mw_rename(const char* oldf, const char* newf)
 {
-    return mw_boinc_rename(oldf, newf, FALSE);
+    if (mw_boinc_rename(oldf, newf, FALSE))
+    {
+        /* If the move with transactions failed for some reason,
+           try again but without transactions */
+        if (mw_boinc_rename(oldf, newf, TRUE))
+        {
+            /* If this still fails, try a simple rename */
+            return rename(oldf, newf);
+        }
+    }
+    return 0;
 }
 
 #else /* !BOINC_APPLICATION */

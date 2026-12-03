@@ -71,7 +71,7 @@ along with Milkyway@Home.  If not, see <http://www.gnu.org/licenses/>.
 #include "milkyway_math.h"
 #include "milkyway_extra.h"
 #include "milkyway_util.h"
-#include "nbody_graphics.h"
+//#include "nbody_graphics.h"
 #include "nbody_potential_types.h"
 
 #include <lua.h>
@@ -122,9 +122,10 @@ typedef struct MW_ALIGN_TYPE
 {
     NBodyNode bodynode;         /* data common to all nodes */
     mwvector vel;               /* velocity of body */
+    int eps2Index;              /* row/column in ctx->eps2[] for this body's type.*/
 } Body;
 
-#define EMPTY_BODY { EMPTY_NODE, ZERO_VECTOR }
+#define EMPTY_BODY { EMPTY_NODE, ZERO_VECTOR, -1 }
 
 #define BODY_TYPE "Body"
 
@@ -370,7 +371,7 @@ typedef struct MW_ALIGN_TYPE NBodyState_s
     Body* bestLikelihoodBodyTab;     /* this one used for out file generation */
     mwvector* acctab;         /* Corresponding accelerations of bodies */
     mwvector* orbitTrace;     /* Trail of center of masses for display purposes */
-    scene_t* scene;
+    //scene_t* scene;
 
     mwvector* shiftByLMC;      /* Accelerations on MW from LMC */
     mwvector LMCpos;        /* Position of LMC */
@@ -455,7 +456,7 @@ typedef struct MW_ALIGN_TYPE NBodyState_s
 
 #define NBODYSTATE_TYPE "NBodyState"
 
-#define EMPTY_NBODYSTATE { EMPTY_TREE, NULL, NULL, NULL, NULL, NULL, NULL, NULL,            \
+#define EMPTY_NBODYSTATE { EMPTY_TREE, NULL, NULL, NULL, NULL, NULL, NULL,                  \
                            NULL, ZERO_VECTOR, ZERO_VECTOR,                                  \
                            NULL, 0,                                                         \
                            0, 0, 0,                                                         \
@@ -473,7 +474,10 @@ typedef struct MW_ALIGN_TYPE NBodyState_s
  */
 typedef struct MW_ALIGN_TYPE NBodyCtx_s
 {
-    real eps2[3];             /* (potential softening parameter)^2, per pair type: [0]=LM-LM, [1]=cross, [2]=DM-DM (v1.96) */
+    real* eps2;                /* (potential softening parameters)^2 */
+    int* eps2_index;
+    size_t eps2_size;
+    real eps2_min;             /* smallest value in eps2[], used for tree code */
     real theta;               /* accuracy parameter: 0.0 */
     real timestep;
     real timeEvolve;
@@ -540,6 +544,8 @@ typedef struct MW_ALIGN_TYPE NBodyCtx_s
 
     unsigned int calibrationRuns; //for calibrating time-dependent potentials
 
+    real samplingBounds[2];    /* radial sampling bounds for mixed dwarf components; 0 uses dynamic defaults */
+
     real Ntsteps;              /* number of time steps to run when manual control is on */
     time_t checkpointT;        /* Period to checkpoint when not using BOINC */
     unsigned int nStep;
@@ -550,7 +556,7 @@ typedef struct MW_ALIGN_TYPE NBodyCtx_s
 } NBodyCtx;
 
 #define NBODYCTX_TYPE "NBodyCtx"
-#define EMPTY_NBODYCTX { {0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0.0, 0.0,                                                        \
+#define EMPTY_NBODYCTX { NULL, NULL, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,                                        \
                          0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,                                                   \
                          0.0, 0.0, 0.0, 0.0, 0.0,                                                             \
                          InvalidCriterion, EXTERNAL_POTENTIAL_DEFAULT,                                        \
@@ -561,6 +567,7 @@ typedef struct MW_ALIGN_TYPE NBodyCtx_s
                          FALSE, 0,                                                                            \
                          0, 0, 0, FALSE, 0,                                                                   \
                          0,                                                                                   \
+                         {0.0, 0.0},                                                                          \
                          0, 0, 0,                                                                             \
                          EMPTY_POTENTIAL}
 

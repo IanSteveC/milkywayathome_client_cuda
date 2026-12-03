@@ -20,12 +20,15 @@ function makePotential()
       halo      = Halo.logarithmic{ vhalo = 114, scaleLength = 12, flattenZ = 1 }
    }
 end
+sp_l, sp_cross, sp_d = calculateEps2(nbody, dwarfRadius)
 
 function makeContext()
    return NBodyCtx.create{
-      timestep   = calculateTimestep(dwarfMass, dwarfRadius),
+      timestep   = calculateTimestepPlummerTest(dwarfMass, dwarfRadius),
       timeEvolve = 3.945,
-      eps2       = calculateEps2(nbody, dwarfRadius),
+      eps2        = {sp_l, sp_cross, sp_cross, sp_d},
+      eps2_index  = {1, -1},
+      eps2_size   = 2,
       criterion  = "sw93",
       useQuad    = true,
       theta      = 1.0,
