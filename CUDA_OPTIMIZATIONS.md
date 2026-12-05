@@ -276,6 +276,89 @@ ForceTree resource usage on sm_70 after the cleanups:
 - 3,340 bytes shared / block (down from 13,372 baseline)
 - 0 bytes local memory spill
 
+## Interaction-list force walk + phase-1 dedup (PR #2, 2026-12-05)
+
+PR #2 (ahorek, merge `a483a26f`) plus follow-ups `34cf7621`. All of it is in
+the single GPU source, so CUDA, Linux HIP and both Windows driver-API apps
+get it. Results are unchanged: every run below gives the eight likelihood
+lines of the CPU reference bit for bit.
+
+What changed:
+- **Force step**: bodies are processed in Morton order (`nbCUDASortCopyKernel`),
+  one body per thread; the walk first collects an interaction list
+  (`d_ilist`, 512 entries per body by default) and then evaluates it
+  (`nbFtEvalList`), with an 8-lane child cache.
+- **Body generation (phase 1)**: `nbCUDAPhase1FunDedupKernel` evaluates the 15
+  distinct stencil probes per node instead of 29 terms, takes a per-node
+  energy, and the host batches about 14 integrals per body into one launch.
+- **CPU path**: linearised tree and AVX2 / AVX-512 / ASIMD group walks
+  (`--simd=auto|none|avx2|avx512|asimd`), `--progress` output.
+
+Follow-up fixes (`34cf7621`):
+- NVIDIA limits a block to 65536 registers. The linked phase-1 kernel needs
+  158 (sm_70) to 204 (sm_80..90) registers per thread, so the PR's 480-thread
+  block failed to launch ("too many resources requested for launch") and
+  phase 1 silently ran on the CPU. CUDA now uses 16 nodes per block (240
+  threads), HIP keeps 32 (480); `NB_P1_NODES_PER_BLOCK` is shared by the
+  kernel and both launch paths, and a failed launch prints a message.
+- The `NBODY_PHASE1_FUN_KERNEL` guard is back, so `get_density` is not emitted
+  out of line and `tools/check_hip_longjump.py` passes on gfx1100-1103.
+- Runtime-API phase-1 copies: pinned + async on CUDA; zero-copy through
+  `hipHostMalloc` buffers on Linux HIP (0.23 -> 0.14 ms per call on a
+  Radeon VII).
+
+Two things to check after touching a kernel's block size, because a lost
+offload produces no error and no wrong result:
+- `cuobjdump -res-usage` on the **linked** binary (the pre-link object shows
+  94 registers for the phase-1 kernel, the linked one 158);
+- `--progress` prints "phase-1 GPU calls N, avg X ms" only when the GPU is
+  really used.
+
+Task wall time, previous release app (`381df5f9`) -> this code, `--nthreads 4
+--use-gpu`, GPU board power sampled at 1 Hz:
+
+| GPU (app) | reported task, 2417 steps | real task, 10768 steps | 40k reference WU, 11211 steps | ms/step | energy per task (Wh) |
+|---|---|---|---|---|---|
+| RX 6800 XT, gfx1030 (Linux HIP) | 102.5 -> 21.8 s | 380.0 -> 84.4 s | 392.8 -> 84.4 s | 29-32 -> 5.3-6.4 | 3.63 / 15.02 / 15.09 -> 0.90 / 3.96 / 3.73 |
+| RX 9060 XT, gfx1200 (Linux HIP) | 309.3 -> 48.1 s | 1251.0 -> 221.3 s | 1262.4 -> 214.1 s | 101-111 -> 15-19 | 4.06 / 17.19 / 17.19 -> 0.80 / 3.71 / 3.52 |
+| Radeon VII, gfx906 wave64 (Linux HIP) | 100.7 -> 27.2 s | 368.1 -> 96.1 s | 394.5 -> 98.0 s | 28-31 -> 6.4-7.3 | 3.61 / 13.95 / 14.38 -> 1.05 / 3.94 / 3.78 |
+| Tesla V100 (Linux CUDA) | 37.9 -> 20.3 s | 116.3 -> 62.7 s | 138.4 -> 70.1 s | 7.5-8.5 -> 3.6-4.1 | 1.30 / 4.73 / 5.21 -> 0.68 / 2.35 / 2.45 |
+| RTX 3080 Ti (Windows CUDA) | 188.5 -> 39.3 s | 699.5 -> 163.8 s | 727.6 -> 167.1 s | 55-60 -> 11-14 | 6.58 / 25.89 / 26.55 -> 1.56 / 6.54 / 6.58 |
+
+Force-phase board power rises on the AMD cards (RX 6800 XT 146-149 W ->
+181-186 W, RX 9060 XT 49-50 W -> 62 W, Radeon VII 141 W -> 154-162 W) and on
+the 3080 Ti (130-135 W -> 145-147 W); it falls slightly on the V100
+(155-164 W -> 144-150 W). The V100 and Radeon VII rows were measured with the
+two cards running at the same time on one host.
+
+CPU path, reported task, 16 threads on a Xeon E5-2697A v4: 113.0 s before,
+80.2 s with AVX2, 96.3 s with `--simd none`; identical results. AVX-512 has
+not been run on hardware here.
+
+Other checks on this code:
+- Linux HIP release build: two multi-type softening tests and a `kill -9` in
+  the middle of the force phase followed by a resume from the checkpoint, on
+  RX 6800 XT and RX 9060 XT.
+- Windows HIP: the 16-arch code object the exe embeds, driven by the same
+  module-API host path built for Linux (`build_hip_driver.sh`), on RX 6800 XT
+  and RX 9060 XT. The module-API path steps about 15% slower than the native
+  Linux app on the RX 6800 XT (6.55 vs 5.60 ms/step; before this change the
+  gap was about 3%, 31.2 vs 30.1 ms/step) and about 2.5% slower on the
+  RX 9060 XT (16.94 vs 16.52 ms/step). Not investigated. The Windows HIP exe
+  itself has not been run on a Windows machine with an AMD card.
+- Windows CUDA release exe on the RTX 3080 Ti (the Windows row above).
+- Linux CUDA release build (Ubuntu 20.04 container): run on the 3080 Ti
+  under WSL2.
+- aarch64 CPU-only build (ASIMD and `--simd none`) on a Jetson Orin Nano:
+  both softening tests, the reported task and the 40k reference WU.
+- Phase-1 harness (`tools/phase1_harness`): 3,240,000 nodes, 0 mismatches on
+  the V100 (16-node blocks) and the Radeon VII (32-node blocks).
+
+Build note: `build_cuda_win.sh` / `build_hip_win.sh` cache the cross-built
+BOINC libraries in `BUILD_DIR/winlibs`. The cache is now tied to the BOINC
+commit (`winlibs/BOINC_REV`): libraries from an older BOINC checkout than the
+headers made a standalone run report "GPU device 0 (BOINC-assigned)".
+
 ## Build & test recipe
 
 ```bash
@@ -303,3 +386,9 @@ Diagnostic env vars:
 - `NBODY_BUILDTREE_MORTON=0` — force legacy buildTree (Morton is default)
 - `NBODY_CUDA_STEP_HEARTBEAT=N` — print steps-per-second every N steps
 - `NBODY_BUILDTREE_MORTON_PROFILE=1` — per-phase timing for the first 5 Morton builds
+- `NBODY_FORCE_ORDER`, `NBODY_FT_ILIST_CAP` — force-step body order and interaction-list size (PR #2)
+- `NBODY_CPU_LINEAR_TREE`, `NBODY_CPU_SIMD` — CPU tree layout and SIMD variant (`--simd` is the CLI form)
+- `NBODY_P1_CPU_BATCH`, `NBODY_P1_SPEC_*`, `NBODY_P1_PREDICT` — phase-1 batching, speculation and path prediction
+
+None of these is needed in production; BOINC cannot set environment
+variables, so anything a user must control has to be a command-line option.

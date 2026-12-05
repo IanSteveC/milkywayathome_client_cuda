@@ -36,10 +36,18 @@ B="$SOURCE_DIR/$BUILD_DIR"
 mkdir -p "$B"
 
 # ---------- 0. BOINC Windows libs (cross-built once, cached) ----------
+# The cache is tied to the BOINC commit it was built from. The app is
+# compiled against the headers in $BOINC_DIR, so libs from an older checkout
+# can disagree with them on struct layout (seen: APP_INIT_DATA.gpu_device_num
+# read back as 0 instead of -1, "GPU device 0 (BOINC-assigned)" in a
+# standalone run).
 W="$B/winlibs"
-if [ ! -f "$W/libboinc.a" ] || [ ! -f "$W/libboinc_api.a" ]; then
-    echo "[boinc] cross-building BOINC libs into $W/"
+BOINC_REV="$(git -C "$BOINC_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+if [ ! -f "$W/libboinc.a" ] || [ ! -f "$W/libboinc_api.a" ] \
+   || [ "$(cat "$W/BOINC_REV" 2>/dev/null)" != "$BOINC_REV" ]; then
+    echo "[boinc] cross-building BOINC libs into $W/ (BOINC $BOINC_REV)"
     mkdir -p "$W/shim"
+    rm -f "$W"/*.o "$W"/*.a "$W/BOINC_REV"
     cat > "$W/shim/config.h" <<'EOF'
 #ifndef BOINC_MINGW_CONFIG_H
 #define BOINC_MINGW_CONFIG_H
@@ -54,6 +62,7 @@ EOF
           INCS="-I$(pwd)/shim -I$BOINC_DIR -I$BOINC_DIR/db -I$BOINC_DIR/lib -I$BOINC_DIR/api -I$BOINC_DIR/zip -I$BOINC_DIR/win_build" \
           OPTFLAGS="-O3 -include $(pwd)/shim/force.h" \
           libboinc.a libboinc_api.a )
+    echo "$BOINC_REV" > "$W/BOINC_REV"
 fi
 
 # ---------- 1. nvcuda.dll import library ----------
