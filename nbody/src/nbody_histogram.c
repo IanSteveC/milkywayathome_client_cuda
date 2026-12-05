@@ -1291,7 +1291,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
         {
             real phi, theta, psi;
 
-            rc = sscanf(lineBuf,
+            rc = mw_sscanf(lineBuf,
                         " phi = %lf , theta = %lf , psi = %lf \n",
                         &phi, &theta, &psi);
             if (rc == 3)
@@ -1303,7 +1303,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
 
         if (!readNGen)
         {
-            rc = sscanf(lineBuf, " n = %u \n", &nGen);
+            rc = mw_sscanf(lineBuf, " n = %u \n", &nGen);
             if (rc == 1)
             {
                 readNGen = TRUE;
@@ -1312,7 +1312,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
         }
         if (!readMass)
         {
-            rc = sscanf(lineBuf, " massPerParticle = %lf \n", &mass);
+            rc = mw_sscanf(lineBuf, " massPerParticle = %lf \n", &mass);
             if (rc == 1)
             {
                 readMass = TRUE;
@@ -1321,7 +1321,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
         }
         if (!readTotalSim)
         {
-            rc = sscanf(lineBuf, " totalSimulated = %u \n", &totalSim);
+            rc = mw_sscanf(lineBuf, " totalSimulated = %u \n", &totalSim);
             if (rc == 1)
             {
                 readTotalSim = TRUE;
@@ -1331,7 +1331,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
         
         if (!readLambdaBins)
         {
-            rc = sscanf(lineBuf, " lambdaBins = %u \n", &lambdaBins);
+            rc = mw_sscanf(lineBuf, " lambdaBins = %u \n", &lambdaBins);
             if(rc == 1)
             {
                 readLambdaBins = TRUE;
@@ -1341,7 +1341,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
 
         if (!readBetaBins)
         {
-            rc = sscanf(lineBuf, " betaBins = %u \n", &betaBins);
+            rc = mw_sscanf(lineBuf, " betaBins = %u \n", &betaBins);
             if(rc == 1)
             {
                 readBetaBins = TRUE;
@@ -1351,7 +1351,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
 
         if (!readL)
         {
-            rc = sscanf(lineBuf, " L = {%lf, %lf, %lf} \n", &L.x, &L.y, &L.z);
+            rc = mw_sscanf(lineBuf, " L = {%lf, %lf, %lf} \n", &L.x, &L.y, &L.z);
             if (rc == 3)
             {
                 readL = TRUE;
@@ -1361,7 +1361,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
 
         if (!readLErr)
         {
-            rc = sscanf(lineBuf, " LErr = {%lf, %lf, %lf} \n", &LErr.x, &LErr.y, &LErr.z);
+            rc = mw_sscanf(lineBuf, " LErr = {%lf, %lf, %lf} \n", &LErr.x, &LErr.y, &LErr.z);
             if (rc == 3)
             {
                 readLErr = TRUE;
@@ -1371,7 +1371,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
 
         if (!readEMDRange)
         {
-            rc = sscanf(lineBuf, " EMDRange = {%s} \n", rangeString);
+            rc = mw_sscanf(lineBuf, " EMDRange = {%s} \n", rangeString);
             if (strlen(rangeString) + 1 >= sizeof(rangeString))
             {
                 mw_printf("Error reading EMDRange: string is too large");
@@ -1387,7 +1387,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
 
         if (!readBetaDispBins)
         {
-            rc = sscanf(lineBuf, " betaDispBins = %u \n", &betaDispBins);
+            rc = mw_sscanf(lineBuf, " betaDispBins = %u \n", &betaDispBins);
             if(rc == 1)
             {
                 readBetaDispBins = TRUE;
@@ -1397,7 +1397,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
 
         if (!readHasPM)
         {
-            rc = sscanf(lineBuf, " hasPM = %u \n", &hasPM);
+            rc = mw_sscanf(lineBuf, " hasPM = %u \n", &hasPM);
             if(rc == 1)
             {
                 readHasPM = TRUE;
@@ -1468,7 +1468,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
         if(usedOrbitParams) // new histogram output, there are more parameters to read in
         {
             if(hasPM == 1) // histogram additionally has proper motion
-            {   rc = sscanf(lineBuf,
+            {   rc = mw_sscanf(lineBuf,
                     "%d %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf\n",
                     &useBin,
                     &lambda,
@@ -1511,7 +1511,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
                 }
             }
             else //histogram only has original orbit parameters
-            {   rc = sscanf(lineBuf,
+            {   rc = mw_sscanf(lineBuf,
                     "%d %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf\n",
                     &useBin,
                     &lambda,
@@ -1554,7 +1554,7 @@ MainStruct* nbReadHistogram(const char* histogramFile)
 
         else // default histogram output (no new parameters)
         {
-            rc = sscanf(lineBuf,
+            rc = mw_sscanf(lineBuf,
                         "%d %lf %lf %lf %lf %lf %lf %lf %lf\n",
                         &useBin,
                         &lambda,

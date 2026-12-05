@@ -332,8 +332,8 @@ the 3080 Ti (130-135 W -> 145-147 W); it falls slightly on the V100
 two cards running at the same time on one host.
 
 CPU path, reported task, 16 threads on a Xeon E5-2697A v4: 113.0 s before,
-80.2 s with AVX2, 96.3 s with `--simd none`; identical results. AVX-512 has
-not been run on hardware here.
+80.2 s with AVX2, 96.3 s with `--simd none`; identical results. AVX-512 was
+first run later (next section).
 
 Other checks on this code:
 - Linux HIP release build: two multi-type softening tests and a `kill -9` in
@@ -358,6 +358,69 @@ Build note: `build_cuda_win.sh` / `build_hip_win.sh` cache the cross-built
 BOINC libraries in `BUILD_DIR/winlibs`. The cache is now tied to the BOINC
 commit (`winlibs/BOINC_REV`): libraries from an older BOINC checkout than the
 headers made a standalone run report "GPU device 0 (BOINC-assigned)".
+
+## CPU walk without gathers, SSE4.1 kernel, Windows text parsing (PR #3, 2026-12-05)
+
+PR #3 (ahorek, merge 2dc2317b) changes the CPU group walk only:
+- The AVX2 and AVX-512 kernels fetched a leaf's softening values with a
+  gather. Each group now copies the eps2 rows for its lanes into a small
+  table once (`eps2Row[k][lane]`) and a leaf is one plain load. The ASIMD
+  kernel uses the same table. With more than `NB_EPS2_ROWS_MAX` (16) particle
+  types the scalar walk is used.
+- AVX2: masked adds instead of blends. The accumulators start at +0.0 and can
+  never become -0.0, so adding a masked +0.0 leaves the bits unchanged.
+- New 2-lane SSE4.1 kernel (`nbody_grav_sse.c`, `--simd sse4`), written for
+  cores with 128-bit vector units. `auto` does not select it: the order is
+  still avx512, avx2, asimd, none.
+
+Wall time, CPU path, all results identical to the references (reported 1.97
+task / 2-type softening test B / 4-type softening test C):
+
+| Machine, build | Variant | Before | PR #3 |
+|---|---|---|---|
+| Xeon E5-2697A v4, Linux, 16 threads | avx2 | 81.2 / 51.6 / 57.0 s | 79.8 / 51.4 / 56.8 s |
+| | sse4 | - | 84.7 / 53.6 / 59.2 s |
+| | none | - | 94.1 / 56.8 / 63.8 s |
+| Ryzen 7 7800X3D, Windows exe, 16 threads | avx512 | 48.1 / 34.3 / 36.9 s | 48.1 / 34.4 / 36.9 s |
+| | avx2 | 55.6 / 36.9 / 40.0 s | 56.1 / 36.9 / 40.0 s |
+| | sse4 | - | 59.7 / 38.9 / 42.5 s |
+| | none | - | 75.7 s (task only) |
+| Ryzen 7 7800X3D, Linux build under WSL2 | avx512 | 40.4 s (task) | 39.8 s (task), 31.3 s (B) |
+| Jetson Orin Nano, 6 threads, test B twice | asimd | 274.0, 274.6 s | 274.0, 273.4 s |
+
+So the change is neutral within noise on these three CPUs. This is the first
+time the AVX-512 kernel ran on hardware (`auto` selects it on the 7800X3D);
+it matches the references before and after the PR. No machine with E-cores
+was available, so the SSE4.1 kernel's intended case is unmeasured; on the two
+x86 CPUs here it is 4-7% slower than AVX2.
+
+### Windows: sscanf is not correctly rounded
+
+The Windows runs of test C (manual body file, 4 particle types) gave
+-96453.058127573 instead of -96453.058120782, with every SIMD variant, with
+the release exe from before the PR, and on the GPU path as well. Tests
+without a body file matched.
+
+Cause: `sscanf("%lf")` in the Windows C runtime (msvcrt, also MinGW's own
+`__mingw_sscanf`) converts decimal text through an extended-precision
+intermediate and rounds twice. In `bodies_types_m2_m3.in` 2 of the 27000
+numbers come out one ulp off, which is enough to change the result. `strtod`
+and `strtof` in the same toolchain agree with glibc (1,500,000 random and
+near-halfway strings, 0 differences; `sscanf` differed on 104,314 of them).
+
+Fix: `mwSscanfStrtod` (`milkyway_util.c`), a small sscanf for the directives
+the input readers use (white space, literals, `%lf`, `%d`, `%u`, `%s`) that
+converts `%lf` with `strtod`. `mw_sscanf` is that function on Windows and
+plain `sscanf` elsewhere, so Linux and aarch64 code is unchanged. It is used
+by the histogram reader, the manual-bodies reader and the particle-data
+header reader. Checked against glibc `sscanf` on every line of the histogram
+and body files, whole and cut at random points, with all 20 format strings:
+744,720 calls, same return value and same stored bytes every time.
+
+With the fix the Windows exe matches the references on test C (avx512, avx2,
+sse4, none and the GPU path on the RTX 3080 Ti), test B and the reported
+task. Every Windows exe built before this commit has the fault for
+workunits that load a body file.
 
 ## Build & test recipe
 

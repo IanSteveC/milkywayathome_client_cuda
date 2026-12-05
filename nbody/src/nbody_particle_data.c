@@ -1,4 +1,5 @@
 #include "nbody_particle_data.h"
+#include "milkyway_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,15 +105,15 @@ ParticleCollection* read_particle_file(const char *filename) {
             }
             /* Other # lines - skip (backward compat) */
         } else if (strstr(start, "simple_output") == start) {
-            sscanf(start, "simple_output = %d", &simple_output);
+            mw_sscanf(start, "simple_output = %d", &simple_output);
             collection->header.simple_output = simple_output;
         } else if (strstr(start, "hasMilkyway") == start) {
-            sscanf(start, "hasMilkyway = %d", &collection->header.has_milkyway);
+            mw_sscanf(start, "hasMilkyway = %d", &collection->header.has_milkyway);
         } else if (strstr(start, "hasLMC") == start) {
-            sscanf(start, "hasLMC = %d", &collection->header.has_lmc);
+            mw_sscanf(start, "hasLMC = %d", &collection->header.has_lmc);
         } else if (strstr(start, "LMC position") == start) {
             double lmc_px, lmc_py, lmc_pz, lmc_vx, lmc_vy, lmc_vz;
-            if (sscanf(start, "LMC position = %lf, %lf, %lf,   LMC velocity = %lf, %lf, %lf",
+            if (mw_sscanf(start, "LMC position = %lf, %lf, %lf,   LMC velocity = %lf, %lf, %lf",
                        &lmc_px, &lmc_py, &lmc_pz, &lmc_vx, &lmc_vy, &lmc_vz) == 6) {
                 collection->header.lmc_pos_x = (real)lmc_px;
                 collection->header.lmc_pos_y = (real)lmc_py;
@@ -136,7 +137,7 @@ ParticleCollection* read_particle_file(const char *filename) {
                     while (*com_equals == ' ' || *com_equals == '\t') com_equals++;
                 }
                 // Parse center of mass values
-                if (sscanf(com_equals, "%lf, %lf, %lf", &com_x, &com_y, &com_z) == 3) {
+                if (mw_sscanf(com_equals, "%lf, %lf, %lf", &com_x, &com_y, &com_z) == 3) {
                     collection->header.com_x = (real)com_x;
                     collection->header.com_y = (real)com_y;
                     collection->header.com_z = (real)com_z;
@@ -151,7 +152,7 @@ ParticleCollection* read_particle_file(const char *filename) {
                 if (*cmom_equals == '=') {
                     cmom_equals++; // Skip the '='
                     while (*cmom_equals == ' ' || *cmom_equals == '\t') cmom_equals++;
-                    if (sscanf(cmom_equals, "%lf, %lf, %lf", &cmom_x, &cmom_y, &cmom_z) == 3) {
+                    if (mw_sscanf(cmom_equals, "%lf, %lf, %lf", &cmom_x, &cmom_y, &cmom_z) == 3) {
                         collection->header.cmom_x = (real)cmom_x;
                         collection->header.cmom_y = (real)cmom_y;
                         collection->header.cmom_z = (real)cmom_z;

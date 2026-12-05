@@ -113,6 +113,31 @@ void mwPerror(const char* fmt, ...);
 void mwPerrorW32(const char* fmt, ...);
 #endif
 
+/* sscanf for the input readers (histogram, manual bodies, particle data).
+ *
+ * The Windows C runtime's scanf family converts decimal text to double
+ * through an extended-precision intermediate, so a small fraction of values
+ * (2 of the 27000 in a 3000-body file) come out one ulp away from the
+ * correctly rounded result that glibc gives, and a run started from them
+ * ends on a different likelihood than on Linux. strtod is correctly rounded
+ * with both runtimes.
+ *
+ * mwSscanfStrtod is a small sscanf that converts %lf with strtod. It knows
+ * the directives those readers use: white space, literal characters, %lf,
+ * %d, %u and %s. mw_sscanf is that function on Windows and plain sscanf
+ * everywhere else. */
+#ifdef __GNUC__
+int mwSscanfStrtod(const char* str, const char* fmt, ...) __attribute__((format(gnu_scanf, 2, 3)));
+#else
+int mwSscanfStrtod(const char* str, const char* fmt, ...);
+#endif
+
+#ifdef _WIN32
+  #define mw_sscanf mwSscanfStrtod
+#else
+  #define mw_sscanf sscanf
+#endif
+
 /* Controlled, but lazy failure */
 #define mw_fail(...)                                \
     do                                              \

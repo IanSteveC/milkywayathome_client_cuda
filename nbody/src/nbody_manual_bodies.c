@@ -127,7 +127,7 @@ static int nbGenerateManualBodiescore(lua_State* luaSt, const char* body_file)
         if (lineBuf[0] == '#' || lineBuf[0] == '\n')
             continue;
 
-        rc = sscanf(lineBuf,
+        rc = mw_sscanf(lineBuf,
                     "%lf %lf %lf %lf %lf %lf %lf %lf %lf \n",
                     &ty[counter],
                     &id[counter],

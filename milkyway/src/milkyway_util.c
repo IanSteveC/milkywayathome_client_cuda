@@ -44,6 +44,7 @@
 #include <time.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <ctype.h>
 
 #ifdef __SSE__
   #include <xmmintrin.h>
@@ -667,6 +668,100 @@ void mwPerrorW32(const char* fmt, ...)
     LocalFree(msgBuf);
 }
 #endif /* _WIN32 */
+
+
+/* See milkyway_util.h. Returns what sscanf returns: the number of
+ * conversions stored, or EOF if the input ran out before the first one. */
+int mwSscanfStrtod(const char* str, const char* fmt, ...)
+{
+    va_list argPtr;
+    const char* s = str;
+    const char* f = fmt;
+    char* end;
+    int n = 0;
+    int inputFailure = FALSE;
+
+    va_start(argPtr, fmt);
+    while (*f)
+    {
+        if (isspace((unsigned char) *f))   /* any amount of white space, including none */
+        {
+            while (isspace((unsigned char) *f))
+                ++f;
+            while (isspace((unsigned char) *s))
+                ++s;
+            continue;
+        }
+
+        if (*f != '%')                     /* literal character */
+        {
+            if (*s == '\0')
+            {
+                inputFailure = TRUE;
+                break;
+            }
+            if (*s != *f)
+                break;
+            ++s;
+            ++f;
+            continue;
+        }
+
+        ++f;
+        while (isspace((unsigned char) *s))   /* all four conversions skip leading white space */
+            ++s;
+        if (*s == '\0')
+        {
+            inputFailure = TRUE;
+            break;
+        }
+
+        if (f[0] == 'l' && f[1] == 'f')
+        {
+            const double v = strtod(s, &end);
+            if (end == s)
+                break;
+            *va_arg(argPtr, double*) = v;
+            f += 2;
+        }
+        else if (f[0] == 'd')
+        {
+            const long v = strtol(s, &end, 10);
+            if (end == s)
+                break;
+            *va_arg(argPtr, int*) = (int) v;
+            f += 1;
+        }
+        else if (f[0] == 'u')
+        {
+            const unsigned long v = strtoul(s, &end, 10);
+            if (end == s)
+                break;
+            *va_arg(argPtr, unsigned int*) = (unsigned int) v;
+            f += 1;
+        }
+        else if (f[0] == 's')
+        {
+            char* out = va_arg(argPtr, char*);
+            end = (char*) s;
+            while (*end != '\0' && !isspace((unsigned char) *end))
+                *out++ = *end++;
+            *out = '\0';
+            f += 1;
+        }
+        else
+        {
+            va_end(argPtr);
+            mw_panic("mwSscanfStrtod: unsupported directive in format '%s'\n", fmt);
+        }
+
+        s = end;
+        ++n;
+    }
+    va_end(argPtr);
+
+    return (n == 0 && inputFailure) ? EOF : n;
+}
 
 
 uint64_t mwEuclidGCD(uint64_t a, uint64_t b)
