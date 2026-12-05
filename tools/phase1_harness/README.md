@@ -1,12 +1,14 @@
 # Phase-1 device integrand harness
 
 Bit-compares the GPU port of the dwarf distribution-function integrand
-(`nbody/include/nbody_cuda_phase1_integrand.h`, both the block-per-node
-kernel and the per-thread kernel) against the same header compiled as host
+(`nbody/include/nbody_cuda_phase1_integrand.h`, both the app's
+nbCUDAPhase1FunDedupKernel and a per-thread reference kernel) against the same header compiled as host
 C++ over crlibm, for every supported dwarf type pair (Plummer, NFW with and
 without cutoff, Cored with and without cutoff, General Hernquist, Einasto
 n>1 and n<1), both isDark values, ~3.2M nodes including 15% below 2h to
-exercise the forward stencil branch. Expected result: 0 mismatches
+exercise the forward stencil branch. Every node carries its own energy, in
+runs of 1..400 nodes per energy, the way the app batches the nodes of many
+integrals into one launch. Expected result: 0 mismatches
 (NaN-flagged nodes are the atan accurate-phase fallback and are recomputed
 on the CPU in production).
 
@@ -47,12 +49,25 @@ Validated 2026-12-01 after the single-call-site / flatten change to the block ke
 (PR #1): RX 6800 XT (gfx1030, ROCm 7.2.1, hipcc -O3) and Tesla V100 (sm_70, CUDA 12.9),
 3240000 nodes each, 0 mismatches.
 
-test_fun.cu carries its own copy of both kernels. The block kernel is sliced out of
-nbody_cuda.cu (from the "Block-per-node variant" comment to the "Per-thread variant"
-comment); re-slice it whenever that kernel changes. The per-thread kernel
-(nbCUDAPhase1FunKernel) lives only here: the app compiles its copy only with
--DNBODY_PHASE1_FUN_KERNEL, because its many call sites keep nbp1::get_density alive as an
-out-of-line function.
+Validated 2026-12-05 after the 15-evaluation kernel with per-node energies (PR #2,
+nbCUDAPhase1FunDedupKernel): Radeon VII (gfx906, wave64, ROCm 7.2.1, hipcc -O3, 32 nodes per
+block) and Tesla V100 (sm_70, CUDA 12.9, 16 nodes per block), 3240000 nodes each,
+0 mismatches.
+
+test_fun.cu carries its own copy of both kernels. The app kernel is sliced out of
+nbody_cuda.cu: the "Block geometry of nbCUDAPhase1FunDedupKernel" comment with its defines,
+and the kernel from the "Phase-1 integrand fun(ri, energy) on the GPU" comment to the
+"Per-thread variant" comment; re-slice both whenever they change. The per-thread kernel
+(nbCUDAPhase1FunKernel, here with a per-node energy) is a harness reference: the app
+compiles its own copy only with -DNBODY_PHASE1_FUN_KERNEL, because its many call sites keep
+nbp1::get_density alive as an out-of-line function.
+
+The harness also stops with "dedup kernel launch failed" if the block does not fit the
+card. That is how the NVIDIA limit shows up (65536 registers per block; see the geometry
+comment), but note the harness is a single nvcc translation unit and the app links its
+device code separately, so the register counts differ: check the app with
+`cuobjdump -res-usage bin/milkyway_nbody`, or run it with --progress and look for
+"phase-1 GPU calls" in the body-generation lines.
 
 This harness runs on one card and cannot see layout-dependent compiler faults on other
 targets. For those, `tools/check_hip_longjump.py <code object or HIP binary>` disassembles

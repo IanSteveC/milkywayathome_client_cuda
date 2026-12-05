@@ -1783,6 +1783,28 @@ extern "C" NBodyStatus_int nbCUDALaunchBuildTreeClear(struct NBodyCUDABuffers* b
  * nbody_cuda_phase1_integrand.h. atan's rare accurate phase surfaces
  * as NaN; the caller recomputes those nodes on the CPU. Validated
  * 400k-point bit-compare vs host. */
+
+/* Block geometry of nbCUDAPhase1FunDedupKernel (see its comment): every
+ * node needs NB_P1_SLOTS evaluations, a block holds NB_P1_NODES_PER_BLOCK
+ * nodes, so a block is NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK threads. The
+ * launch sites (runtime API and driver API, which is compiled without the
+ * device code) and the kernel must agree, so the numbers live here.
+ *
+ * AMD: 32 nodes, 480 threads. NVIDIA: 16 nodes, 240 threads. CUDA limits a
+ * block to 65536 registers; the linked kernel needs 158 per thread on
+ * sm_70 (its out-of-line callees count), so 480 threads fail to launch
+ * with "too many resources requested for launch" and phase 1 would
+ * silently run on the CPU. 240 threads fit for any register count nvcc
+ * can emit (255 max). With 16 nodes a warp holds two slots; slots 2k and
+ * 2k+1 always run the same function (potential for slots 0-9, density
+ * for 10-14), so warps still do not mix the two. */
+#define NB_P1_SLOTS 15
+#if defined(__HIP__) || defined(NBODY_HIP_DRIVER_API)
+#  define NB_P1_NODES_PER_BLOCK 32
+#else
+#  define NB_P1_NODES_PER_BLOCK 16
+#endif
+
 #if !defined(NBODY_CUDA_DRIVER_API)
 #include "nbody_cuda_crlibm_exp.cuh"
 #include "nbody_cuda_crlibm_atan.cuh"
@@ -1831,22 +1853,34 @@ namespace nbp1 {
  *   forward  (ri <  2h): j = 0..4 -> ri, ri+h, ri+2h, ri+3h, ri+4h
  *   slot s = 5*kind + j, kind 0 = potential(c1), 1 = potential(c2),
  *   2 = density(component per isDark)
- * A block is 15 warps x 32 nodes; warp s evaluates slot s for its 32
- * nodes, so every warp runs ONE function on ONE component without
- * divergence. Warp 0 then combines the terms with the exact CPU stencil
+ * A block is NB_P1_SLOTS x NB_P1_NODES_PER_BLOCK threads (geometry and
+ * the per-vendor node count: see the defines above); thread
+ * slot * NODES + ln evaluates slot `slot` for the block's node ln. With
+ * 32 nodes on a 32-wide warp, warp s runs slot s: ONE function on ONE
+ * component, no divergence. With 16 nodes, or 32 nodes on 64-wide waves,
+ * a warp holds slots 2k and 2k+1, which are the same function. The
+ * first NODES threads then combine the terms with the exact CPU stencil
  * arithmetic (same coefficients and summation order). Validated
  * bit-exact against the host fun() (the earlier one-warp-per-node kernel
  * evaluated all 29 terms, mixing the three functions in each warp: the
  * same results at less than half the throughput).
  *
  * Each lane picks its (function, component, radius) and then makes ONE
- * call per function; NB_P1_FLATTEN inlines the whole call tree. Out of
- * line, get_density/get_potential are ~20k instructions and the AMDGPU
- * compiler (ROCm 7.2, clang 21/22) relaxes their far branches through
- * s[30:31] -- the return address -- without saving it: a lane that takes
- * such a branch never returns and the kernel spins forever (seen with
- * Plummer, NFW and General Hernquist dwarfs). Inlined, there is no return
- * address to corrupt.
+ * call per function, so NB_P1_FLATTEN can inline get_potential and
+ * get_density into this kernel. Out of line, get_density is ~22k
+ * instructions on gfx1100-gfx1103 and the AMDGPU compiler (ROCm 7.2,
+ * clang 21/22) relaxes its far branches through s[30:31] -- the return
+ * address -- without saving it: a lane that takes such a branch never
+ * returns and the kernel spins forever (seen with Plummer, NFW and
+ * General Hernquist dwarfs). Inlined, there is no return address to
+ * corrupt.
+ *
+ * clang's flatten is NOT recursive: it inlines this kernel's direct
+ * callees only. UpperIncompleteGammaFunc (called from the inlined
+ * get_potential) stays out of line. It is below the short-branch range
+ * on every target today; tools/check_hip_longjump.py (run by
+ * build_hip.sh and build_hip_win.sh) fails the build if any out-of-line
+ * device function ever gets a long jump through its return address.
  *
  * es[] carries a per-node energy, so one launch can hold the nodes of a
  * whole batch of dist_fun integrals (see nbody_mixeddwarf.c). */
@@ -1855,8 +1889,6 @@ namespace nbp1 {
 #else
 #  define NB_P1_FLATTEN
 #endif
-#define NB_P1_SLOTS 15
-#define NB_P1_NODES_PER_BLOCK 32
 extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunDedupKernel(
     const double* __restrict__ xs, const double* __restrict__ es, int n,
     nbp1::Dwarf c1, nbp1::Dwarf c2, int isDark,
@@ -1985,6 +2017,13 @@ extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunDedupKernel(
     out[node] = dsqden_dpsisq * denominator;
 }
 
+/* Per-thread variant (one node per thread, calls nbp1::fun directly).
+ * Never launched by the app: it exists for tools/phase1_harness. It is
+ * compiled only on request because its many call sites keep get_density
+ * alive as an out-of-line function, which on gfx1100-gfx1103 is the
+ * function with the return-address-clobbering long jumps described
+ * above (the build check then fails). */
+#if defined(NBODY_PHASE1_FUN_KERNEL)
 extern "C" __global__ void nbCUDAPhase1FunKernel(
     const double* __restrict__ xs, int n,
     nbp1::Dwarf c1, nbp1::Dwarf c2, double energy, int isDark,
@@ -1993,6 +2032,7 @@ extern "C" __global__ void nbCUDAPhase1FunKernel(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = nbp1::fun(xs[i], &c1, &c2, energy, isDark);
 }
+#endif /* NBODY_PHASE1_FUN_KERNEL */
 
 /* set from nbMain when the app runs with --use-gpu */
 extern "C" { int nbCUDAPhase1Enable = 0; }
@@ -2027,22 +2067,63 @@ extern "C" int nbCUDAPhase1Eval(const double* xs, const double* es, int n,
     if (policy != 1) return -1;
     if (broken || n < 0) return -1;
     if (n == 0) return 0;   /* probe: offload available */
+    static double* h_in = NULL; static double* h_out = NULL;
     if (n > cap) {
         if (d_x) cudaFree(d_x);
         if (d_o) cudaFree(d_o);
+        if (h_in)  cudaFreeHost(h_in);
+        if (h_out) cudaFreeHost(h_out);
         cap = n * 2 + 256;
+        /* h_in / d_x hold xs[0..n) followed by es[0..n) */
         if (cudaMalloc((void**)&d_x, (size_t)cap*16) != cudaSuccess ||
-            cudaMalloc((void**)&d_o, (size_t)cap*8) != cudaSuccess) { broken = 1; return -1; }
+            cudaMalloc((void**)&d_o, (size_t)cap*8) != cudaSuccess ||
+            cudaMallocHost((void**)&h_in,  (size_t)cap*16) != cudaSuccess ||
+            cudaMallocHost((void**)&h_out, (size_t)cap*8) != cudaSuccess) { broken = 1; return -1; }
     }
-    /* d_x holds xs[0..cap) then es[0..cap) */
-    if (cudaMemcpy(d_x, xs, (size_t)n*8, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(d_x + cap, es, (size_t)n*8, cudaMemcpyHostToDevice) != cudaSuccess) { broken = 1; return -1; }
+    /* Pinned staging and ONE stream sync per call, the same shape as the
+     * driver-API path below. A call is latency-bound (about 8k nodes;
+     * ~50k calls for a 40k-body dwarf), so round trips are what it costs.
+     *  CUDA: async copies in and out. Three synchronous cudaMemcpy round
+     *        trips from pageable memory cost 140 us per call on a V100,
+     *        this costs 116 us.
+     *  HIP:  hipHostMalloc memory is mapped into the device address
+     *        space, so the kernel reads its inputs and writes its results
+     *        straight through the pinned buffers (zero-copy). Radeon VII,
+     *        Linux: 0.23 ms per call with synchronous copies, 0.22 ms
+     *        with async copies, 0.14 ms zero-copy. */
+    memcpy(h_in, xs, (size_t)n*8);
+    memcpy(h_in + n, es, (size_t)n*8);
     nbp1::Dwarf a, b;
     memcpy(&a, c1, sizeof(a)); memcpy(&b, c2, sizeof(b));
-    nbCUDAPhase1FunDedupKernel<<<(n + NB_P1_NODES_PER_BLOCK - 1) / NB_P1_NODES_PER_BLOCK,
-                                 NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK>>>(d_x, d_x + cap, n, a, b, isDark, d_o);
-    if (cudaGetLastError() != cudaSuccess) { broken = 1; return -1; }
-    if (cudaMemcpy(out, d_o, (size_t)n*8, cudaMemcpyDeviceToHost) != cudaSuccess) { broken = 1; return -1; }
+    {
+#if defined(__HIP__)
+        double* k_x = h_in; double* k_o = h_out;
+        cudaError_t le = cudaSuccess;
+#else
+        double* k_x = d_x; double* k_o = d_o;
+        cudaError_t le = cudaMemcpyAsync(d_x, h_in, (size_t)n*16, cudaMemcpyHostToDevice, 0);
+#endif
+        if (le == cudaSuccess)
+        {
+            nbCUDAPhase1FunDedupKernel<<<(n + NB_P1_NODES_PER_BLOCK - 1) / NB_P1_NODES_PER_BLOCK,
+                                         NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK>>>(k_x, k_x + n, n, a, b, isDark, k_o);
+            le = cudaGetLastError();
+        }
+#if !defined(__HIP__)
+        if (le == cudaSuccess)
+            le = cudaMemcpyAsync(h_out, d_o, (size_t)n*8, cudaMemcpyDeviceToHost, 0);
+#endif
+        if (le == cudaSuccess)
+            le = cudaStreamSynchronize(0);
+        if (le != cudaSuccess)
+        {
+            fprintf(stderr, NBODY_GPU_TAG " phase-1 GPU offload failed (%s); using the CPU path\n",
+                    cudaGetErrorString(le));
+            broken = 1;
+            return -1;
+        }
+    }
+    memcpy(out, h_out, (size_t)n*8);
     return 0;
 }
 #else
@@ -2099,14 +2180,23 @@ extern "C" int nbCUDAPhase1Eval(const double* xs, const double* es, int n,
 #endif
     CUdeviceptr k_e = (CUdeviceptr)((uintptr_t)k_x + (uintptr_t)n * 8);   /* void* on HIP */
     void* params[] = { &k_x, &k_e, &n, (void*)c1, (void*)c2, &isDark, &k_o, NULL };
-    /* 15 warps x 32 nodes per block (NB_P1_SLOTS x NB_P1_NODES_PER_BLOCK) */
-    if (cuLaunchKernel(nbfn_nbCUDAPhase1FunDedupKernel,
-                       (unsigned)((n + 31) / 32), 1, 1, 15 * 32, 1, 1, 0, 0, params, NULL) != CUDA_SUCCESS)
-    { broken = 1; return -1; }
+    {
+        CUresult le = cuLaunchKernel(nbfn_nbCUDAPhase1FunDedupKernel,
+                                     (unsigned)((n + NB_P1_NODES_PER_BLOCK - 1) / NB_P1_NODES_PER_BLOCK), 1, 1,
+                                     NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK, 1, 1, 0, 0, params, NULL);
 #if !defined(NBODY_HIP_DRIVER_API)
-    if (cuMemcpyDtoHAsync(h_out, d_o, (size_t)n*8, 0) != CUDA_SUCCESS) { broken = 1; return -1; }
+        if (le == CUDA_SUCCESS)
+            le = cuMemcpyDtoHAsync(h_out, d_o, (size_t)n*8, 0);
 #endif
-    if (cuStreamSynchronize(0) != CUDA_SUCCESS) { broken = 1; return -1; }
+        if (le == CUDA_SUCCESS)
+            le = cuStreamSynchronize(0);
+        if (le != CUDA_SUCCESS)
+        {
+            fprintf(stderr, NBODY_GPU_TAG " phase-1 GPU offload failed (error %d); using the CPU path\n", (int) le);
+            broken = 1;
+            return -1;
+        }
+    }
     memcpy(out, h_out, (size_t)n*8);
     return 0;
 }

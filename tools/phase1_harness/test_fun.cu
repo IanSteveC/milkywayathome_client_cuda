@@ -13,6 +13,7 @@
 #define cudaMemcpyHostToDevice   hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost   hipMemcpyDeviceToHost
 #define cudaDeviceSynchronize    hipDeviceSynchronize
+#define cudaGetLastError         hipGetLastError
 #define cudaSuccess              hipSuccess
 #else
 #include <cuda_runtime.h>
@@ -23,7 +24,12 @@ extern "C" {
 #include "nbody_cuda_crlibm.cuh"
 #include "nbody_cuda_crlibm_exp.cuh"
 #include "nbody_cuda_crlibm_atan.cuh"
-static __device__ double nb_p1_atan(double x){ int u=0; double v=cuda_crlibm_atan_rn(x,&u); return u ? nan("") : v; }
+#if defined(__HIP__)
+#  define NB_DEV_NAN() __builtin_nan("")
+#else
+#  define NB_DEV_NAN() nan("")
+#endif
+static __device__ double nb_p1_atan(double x){ int u=0; double v=cuda_crlibm_atan_rn(x,&u); return u ? NB_DEV_NAN() : v; }
 namespace nbp1 {
 #define NB_P1_QUAL __device__
 #define fprintf(f, ...) printf(__VA_ARGS__)
@@ -46,132 +52,156 @@ namespace nbp1 {
 #undef NB_P1_QUAL
 }
 
-/* Block-per-node variant: 29 lanes evaluate the independent
- * potential/density sub-terms of fun() in parallel; lane 0 combines
- * them with the exact CPU stencil arithmetic (same coefficients, same
- * summation order, h = 0.001). Kernel wall drops from the SUM of the
- * ~29 serial evaluations to the SLOWEST single one. Bit-exact:
- * validated against the host fun() in the standalone harness. */
+/* Block geometry of nbCUDAPhase1FunDedupKernel (see its comment): every
+ * node needs NB_P1_SLOTS evaluations, a block holds NB_P1_NODES_PER_BLOCK
+ * nodes, so a block is NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK threads. The
+ * launch sites (runtime API and driver API, which is compiled without the
+ * device code) and the kernel must agree, so the numbers live here.
+ *
+ * AMD: 32 nodes, 480 threads. NVIDIA: 16 nodes, 240 threads. CUDA limits a
+ * block to 65536 registers; the linked kernel needs 158 per thread on
+ * sm_70 (its out-of-line callees count), so 480 threads fail to launch
+ * with "too many resources requested for launch" and phase 1 would
+ * silently run on the CPU. 240 threads fit for any register count nvcc
+ * can emit (255 max). With 16 nodes a warp holds two slots; slots 2k and
+ * 2k+1 always run the same function (potential for slots 0-9, density
+ * for 10-14), so warps still do not mix the two. */
+#define NB_P1_SLOTS 15
+#if defined(__HIP__) || defined(NBODY_HIP_DRIVER_API)
+#  define NB_P1_NODES_PER_BLOCK 32
+#else
+#  define NB_P1_NODES_PER_BLOCK 16
+#endif
+
+/* Phase-1 integrand fun(ri, energy) on the GPU, one value per node.
+ *
+ * fun() combines 29 stencil terms (v1.97 CPU code, nbody_math_funcs.c
+ * first_derivative/second_derivative with h = 0.001: centered 5-point
+ * stencils when ri >= 2h, forward ones over ri .. ri+4h otherwise, so no
+ * probe goes negative). They are only 15 distinct evaluations: the
+ * first- and second-derivative stencils probe the same five radii, and
+ * the denominator's potential at ri is one of them. Each slot uses the
+ * exact radius expression of the CPU stencil, so a shared value is
+ * bit-identical to what the duplicate term computes:
+ *   centered (ri >= 2h): j = 0..4 -> ri-2h, ri-h, ri, ri+h, ri+2h
+ *   forward  (ri <  2h): j = 0..4 -> ri, ri+h, ri+2h, ri+3h, ri+4h
+ *   slot s = 5*kind + j, kind 0 = potential(c1), 1 = potential(c2),
+ *   2 = density(component per isDark)
+ * A block is NB_P1_SLOTS x NB_P1_NODES_PER_BLOCK threads (geometry and
+ * the per-vendor node count: see the defines above); thread
+ * slot * NODES + ln evaluates slot `slot` for the block's node ln. With
+ * 32 nodes on a 32-wide warp, warp s runs slot s: ONE function on ONE
+ * component, no divergence. With 16 nodes, or 32 nodes on 64-wide waves,
+ * a warp holds slots 2k and 2k+1, which are the same function. The
+ * first NODES threads then combine the terms with the exact CPU stencil
+ * arithmetic (same coefficients and summation order). Validated
+ * bit-exact against the host fun() (the earlier one-warp-per-node kernel
+ * evaluated all 29 terms, mixing the three functions in each warp: the
+ * same results at less than half the throughput).
+ *
+ * Each lane picks its (function, component, radius) and then makes ONE
+ * call per function, so NB_P1_FLATTEN can inline get_potential and
+ * get_density into this kernel. Out of line, get_density is ~22k
+ * instructions on gfx1100-gfx1103 and the AMDGPU compiler (ROCm 7.2,
+ * clang 21/22) relaxes its far branches through s[30:31] -- the return
+ * address -- without saving it: a lane that takes such a branch never
+ * returns and the kernel spins forever (seen with Plummer, NFW and
+ * General Hernquist dwarfs). Inlined, there is no return address to
+ * corrupt.
+ *
+ * clang's flatten is NOT recursive: it inlines this kernel's direct
+ * callees only. UpperIncompleteGammaFunc (called from the inlined
+ * get_potential) stays out of line. It is below the short-branch range
+ * on every target today; tools/check_hip_longjump.py (run by
+ * build_hip.sh and build_hip_win.sh) fails the build if any out-of-line
+ * device function ever gets a long jump through its return address.
+ *
+ * es[] carries a per-node energy, so one launch can hold the nodes of a
+ * whole batch of dist_fun integrals (see nbody_mixeddwarf.c). */
 #if defined(__HIP__)
 #  define NB_P1_FLATTEN __attribute__((flatten))
 #else
 #  define NB_P1_FLATTEN
 #endif
-extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunBlockKernel(
-    const double* __restrict__ xs, int n,
-    nbp1::Dwarf c1, nbp1::Dwarf c2, double energy, int isDark,
+extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunDedupKernel(
+    const double* __restrict__ xs, const double* __restrict__ es, int n,
+    nbp1::Dwarf c1, nbp1::Dwarf c2, int isDark,
     double* __restrict__ out)
 {
-    const int node = blockIdx.x;
-    if (node >= n) return;
-    const double ri = xs[node];
+    __shared__ double sv[NB_P1_SLOTS][NB_P1_NODES_PER_BLOCK];
+    const int slot = (int) threadIdx.x / NB_P1_NODES_PER_BLOCK;
+    const int ln   = (int) threadIdx.x % NB_P1_NODES_PER_BLOCK;
+    const int node = (int) blockIdx.x * NB_P1_NODES_PER_BLOCK + ln;
     const double h  = 0.001;
-    const nbp1::Dwarf* dc = isDark ? &c2 : &c1;
-    __shared__ double ev[29];
 
-    /* v1.97 CPU stencils: centered 5-point when ri >= 2h, otherwise a
-     * forward 5-point stencil over (x, x+h, .., x+4h) so no probe goes
-     * negative (nbody_math_funcs.c first_derivative/second_derivative).
-     * ri is block-uniform, so this branch never diverges. */
-    const int centered = (ri >= 2.0 * h);
-
-    const int l = threadIdx.x;
-    if (l < 29)
+    if (node < n)
     {
-        /* Pick this lane's (function, component, radius), then make ONE
-         * call. The radius expressions are exactly the CPU stencils'.
-         * A single call site lets NB_P1_FLATTEN inline get_potential and
-         * get_density into this kernel. Out of line, get_density is
-         * ~22k instructions on gfx1100-gfx1103, and the AMDGPU compiler
-         * (ROCm 7.2.1) relaxes its far branches through s[30:31] -- the
-         * return address -- without restoring it. A lane that takes such
-         * a branch never returns and the kernel spins forever (Plummer
-         * dwarfs, i.e. every 1.97 orbit-fitting task). Inlined, there is
-         * no return address to corrupt.
-         *
-         * clang's flatten is NOT recursive: it inlines this kernel's
-         * direct callees only. UpperIncompleteGammaFunc (called from the
-         * inlined get_potential) and the two get_potential calls made by
-         * nbp1::potential() in the diff == 0 fallback below stay out of
-         * line. They are below the short-branch range on every target
-         * today; tools/check_hip_longjump.py (run by build_hip.sh and
-         * build_hip_win.sh) fails the build if any out-of-line device
-         * function ever gets a long jump through its return address. */
-        const nbp1::Dwarf* m = &c1;
-        double r = ri;
-        int kind = -1;   /* 0 potential, 1 density, -1 unused lane */
+        const double ri = xs[node];
+        const int centered = (ri >= 2.0 * h);
+        const int kind = slot / 5;
+        const int j    = slot % 5;
+        const nbp1::Dwarf* m = (kind == 0) ? &c1 : (kind == 1) ? &c2 : (isDark ? &c2 : &c1);
+        double r;
         if (centered)
         {
-            switch (l) {
-                /* pot c1 / c2, 1st-derivative points (p1..p4 order) */
-                case 0:  m = &c1; r = (ri - 2.0 * h); kind = 0; break;
-                case 1:  m = &c1; r = (ri - h); kind = 0; break;
-                case 2:  m = &c1; r = (ri + 2.0 * h); kind = 0; break;
-                case 3:  m = &c1; r = (ri + h); kind = 0; break;
-                case 4:  m = &c2; r = (ri - 2.0 * h); kind = 0; break;
-                case 5:  m = &c2; r = (ri - h); kind = 0; break;
-                case 6:  m = &c2; r = (ri + 2.0 * h); kind = 0; break;
-                case 7:  m = &c2; r = (ri + h); kind = 0; break;
-                /* pot c1 / c2, 2nd-derivative points (p1..p5 order) */
-                case 8:  m = &c1; r = (ri + 2.0 * h); kind = 0; break;
-                case 9:  m = &c1; r = (ri + h); kind = 0; break;
-                case 10: m = &c1; r = (ri); kind = 0; break;
-                case 11: m = &c1; r = (ri - h); kind = 0; break;
-                case 12: m = &c1; r = (ri - 2.0 * h); kind = 0; break;
-                case 13: m = &c2; r = (ri + 2.0 * h); kind = 0; break;
-                case 14: m = &c2; r = (ri + h); kind = 0; break;
-                case 15: m = &c2; r = (ri); kind = 0; break;
-                case 16: m = &c2; r = (ri - h); kind = 0; break;
-                case 17: m = &c2; r = (ri - 2.0 * h); kind = 0; break;
-                /* density (component per isDark), 1st then 2nd points */
-                case 18: m = dc; r = (ri - 2.0 * h); kind = 1; break;
-                case 19: m = dc; r = (ri - h); kind = 1; break;
-                case 20: m = dc; r = (ri + 2.0 * h); kind = 1; break;
-                case 21: m = dc; r = (ri + h); kind = 1; break;
-                case 22: m = dc; r = (ri + 2.0 * h); kind = 1; break;
-                case 23: m = dc; r = (ri + h); kind = 1; break;
-                case 24: m = dc; r = (ri); kind = 1; break;
-                case 25: m = dc; r = (ri - h); kind = 1; break;
-                case 26: m = dc; r = (ri - 2.0 * h); kind = 1; break;
-                /* potential at ri for the denominator */
-                case 27: m = &c1; r = ri; kind = 0; break;
-                case 28: m = &c2; r = ri; kind = 0; break;
+            switch (j) {
+                case 0:  r = (ri - 2.0 * h); break;
+                case 1:  r = (ri - h); break;
+                case 2:  r = (ri); break;
+                case 3:  r = (ri + h); break;
+                default: r = (ri + 2.0 * h); break;
             }
         }
         else
         {
-            /* forward stencil: f0..f4 at x + k*h, k = 0..4. The CPU's
-             * first_ and second_derivative probe the same five points, so
-             * one evaluation per point serves both (pure functions). */
-            switch (l) {
-                case 0:  m = &c1; r = ri; kind = 0; break;
-                case 1:  m = &c1; r = ri + h; kind = 0; break;
-                case 2:  m = &c1; r = ri + 2.0 * h; kind = 0; break;
-                case 3:  m = &c1; r = ri + 3.0 * h; kind = 0; break;
-                case 4:  m = &c1; r = ri + 4.0 * h; kind = 0; break;
-                case 5:  m = &c2; r = ri; kind = 0; break;
-                case 6:  m = &c2; r = ri + h; kind = 0; break;
-                case 7:  m = &c2; r = ri + 2.0 * h; kind = 0; break;
-                case 8:  m = &c2; r = ri + 3.0 * h; kind = 0; break;
-                case 9:  m = &c2; r = ri + 4.0 * h; kind = 0; break;
-                case 10: m = dc; r = ri; kind = 1; break;
-                case 11: m = dc; r = ri + h; kind = 1; break;
-                case 12: m = dc; r = ri + 2.0 * h; kind = 1; break;
-                case 13: m = dc; r = ri + 3.0 * h; kind = 1; break;
-                case 14: m = dc; r = ri + 4.0 * h; kind = 1; break;
-                /* potential at ri for the denominator */
-                case 27: m = &c1; r = ri; kind = 0; break;
-                case 28: m = &c2; r = ri; kind = 0; break;
-                default:  break;
+            switch (j) {
+                case 0:  r = ri; break;
+                case 1:  r = ri + h; break;
+                case 2:  r = ri + 2.0 * h; break;
+                case 3:  r = ri + 3.0 * h; break;
+                default: r = ri + 4.0 * h; break;
             }
         }
-        double v = 0.0;
-        if (kind == 0)      v = nbp1::get_potential(m, r);
-        else if (kind == 1) v = nbp1::get_density(m, r);
-        ev[l] = v;
+        /* one call site per function (far-branch note above) */
+        double v;
+        if (kind < 2) v = nbp1::get_potential(m, r);
+        else          v = nbp1::get_density(m, r);
+        sv[slot][ln] = v;
     }
     __syncthreads();
-    if (l != 0) return;
+    if (slot != 0 || node >= n) return;
+
+    const double ri = xs[node];
+    const double energy = es[node];
+    const int centered = (ri >= 2.0 * h);
+    double ev[29];
+#define NB_P1_SV(kind, j) sv[5 * (kind) + (j)][ln]
+    if (centered)
+    {
+        /* the CPU stencils' term order: first_derivative p1..p4 at
+         * ri-2h, ri-h, ri+2h, ri+h; second_derivative p1..p5 at ri+2h ..
+         * ri-2h. Here j = 0..4 is ri-2h .. ri+2h. */
+        ev[0]  = NB_P1_SV(0, 0); ev[1]  = NB_P1_SV(0, 1); ev[2]  = NB_P1_SV(0, 4); ev[3]  = NB_P1_SV(0, 3);
+        ev[4]  = NB_P1_SV(1, 0); ev[5]  = NB_P1_SV(1, 1); ev[6]  = NB_P1_SV(1, 4); ev[7]  = NB_P1_SV(1, 3);
+        ev[8]  = NB_P1_SV(0, 4); ev[9]  = NB_P1_SV(0, 3); ev[10] = NB_P1_SV(0, 2); ev[11] = NB_P1_SV(0, 1); ev[12] = NB_P1_SV(0, 0);
+        ev[13] = NB_P1_SV(1, 4); ev[14] = NB_P1_SV(1, 3); ev[15] = NB_P1_SV(1, 2); ev[16] = NB_P1_SV(1, 1); ev[17] = NB_P1_SV(1, 0);
+        ev[18] = NB_P1_SV(2, 0); ev[19] = NB_P1_SV(2, 1); ev[20] = NB_P1_SV(2, 4); ev[21] = NB_P1_SV(2, 3);
+        ev[22] = NB_P1_SV(2, 4); ev[23] = NB_P1_SV(2, 3); ev[24] = NB_P1_SV(2, 2); ev[25] = NB_P1_SV(2, 1); ev[26] = NB_P1_SV(2, 0);
+    }
+    else
+    {
+        for (int q = 0; q < 5; ++q)
+        {
+            ev[q]      = NB_P1_SV(0, q);
+            ev[5 + q]  = NB_P1_SV(1, q);
+            ev[10 + q] = NB_P1_SV(2, q);
+        }
+        for (int q = 15; q < 27; ++q) ev[q] = 0.0;   /* unused */
+    }
+    /* potential at ri for the denominator: centered j = 2, forward j = 0 */
+    ev[27] = centered ? NB_P1_SV(0, 2) : NB_P1_SV(0, 0);
+    ev[28] = centered ? NB_P1_SV(1, 2) : NB_P1_SV(1, 0);
+#undef NB_P1_SV
 
     /* ---- combine: EXACT transcription of the CPU arithmetic ---- */
     double first_deriv_psi, second_deriv_psi, first_deriv_density, second_deriv_density;
@@ -221,15 +251,16 @@ extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunBlockKernel(
     out[node] = dsqden_dpsisq * denominator;
 }
 
-/* Per-thread variant: harness-only reference kernel (the app compiles its
- * copy only with -DNBODY_PHASE1_FUN_KERNEL, see nbody_cuda.cu). */
+/* Per-thread variant: harness-only reference kernel, with a per-node
+ * energy like the app kernel (the app compiles its own scalar-energy copy
+ * only with -DNBODY_PHASE1_FUN_KERNEL, see nbody_cuda.cu). */
 extern "C" __global__ void nbCUDAPhase1FunKernel(
-    const double* __restrict__ xs, int n,
-    nbp1::Dwarf c1, nbp1::Dwarf c2, double energy, int isDark,
+    const double* __restrict__ xs, const double* __restrict__ es, int n,
+    nbp1::Dwarf c1, nbp1::Dwarf c2, int isDark,
     double* __restrict__ out)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = nbp1::fun(xs[i], &c1, &c2, energy, isDark);
+    if (i < n) out[i] = nbp1::fun(xs[i], &c1, &c2, es[i], isDark);
 }
 
 
@@ -250,8 +281,8 @@ int main(int argc,char**argv){
     while(fread(&d,sizeof(d),1,f)==1) dw.push_back(d); fclose(f);
     printf("loaded %zu dwarfs, sizeof=%zu (nbp1 %zu)\n", dw.size(), sizeof(href::Dwarf), sizeof(nbp1::Dwarf));
     const int N = argc>1 ? atoi(argv[1]) : 20000;
-    double *dx,*dob,*dof; cudaMalloc(&dx,N*8); cudaMalloc(&dob,N*8); cudaMalloc(&dof,N*8);
-    std::vector<double> xs(N), ob(N), of(N);
+    double *dx,*de,*dob,*dof; cudaMalloc(&dx,N*8); cudaMalloc(&de,N*8); cudaMalloc(&dob,N*8); cudaMalloc(&dof,N*8);
+    std::vector<double> xs(N), es(N), ob(N), of(N);
     uint64_t seed=88172645463325252ull;
     long total=0, mism_block=0, mism_fun=0, nan_flag=0, fwd=0; long pair_m[16][16][2]={{{0}}};
     /* component pairs: (i,j) for all i,j incl same-type pairs; isDark both */
@@ -263,20 +294,29 @@ int main(int argc,char**argv){
             /* 15% of nodes below 2h to exercise the forward stencil; rest log-uniform over 1e-3..50*scale */
             xs[k] = (u<0.15) ? urand(&seed)*0.002 : 1e-3*pow(50.0*scale/1e-3, urand(&seed));
         }
-        /* energy: psi at a random radius, like dist_fun (energy = potential(r) - v^2/2) */
-        double r0 = 1e-2*pow(20.0*scale/1e-2, urand(&seed));
-        double energy = href::potential(r0,&c1,&c2) * (0.2 + 0.8*urand(&seed));
+        /* energy: psi at a random radius, like dist_fun (energy = potential(r) - v^2/2).
+         * The app batches the nodes of many integrals into one launch, each with its own
+         * energy: nodes come in runs of 1..400 that share one energy. */
+        for(int k=0;k<N;){
+            double r0 = 1e-2*pow(20.0*scale/1e-2, urand(&seed));
+            double energy = href::potential(r0,&c1,&c2) * (0.2 + 0.8*urand(&seed));
+            int run = 1 + (int)(urand(&seed)*400.0);
+            for(int q=0;q<run && k<N;++q,++k) es[k]=energy;
+        }
         cudaMemcpy(dx,xs.data(),N*8,cudaMemcpyHostToDevice);
+        cudaMemcpy(de,es.data(),N*8,cudaMemcpyHostToDevice);
         nbp1::Dwarf n1, n2; memcpy(&n1,&c1,sizeof n1); memcpy(&n2,&c2,sizeof n2);
-        nbCUDAPhase1FunBlockKernel<<<N,32>>>(dx,N,n1,n2,energy,isDark,dob);
-        nbCUDAPhase1FunKernel<<<(N+127)/128,128>>>(dx,N,n1,n2,energy,isDark,dof);
+        nbCUDAPhase1FunDedupKernel<<<(N + NB_P1_NODES_PER_BLOCK - 1) / NB_P1_NODES_PER_BLOCK,
+                                     NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK>>>(dx,de,N,n1,n2,isDark,dob);
+        if(cudaGetLastError()!=cudaSuccess){ printf("dedup kernel launch failed (block of %d threads)\n", NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK); return 2; }
+        nbCUDAPhase1FunKernel<<<(N+127)/128,128>>>(dx,de,N,n1,n2,isDark,dof);
         if(cudaDeviceSynchronize()!=cudaSuccess){ printf("CUDA error\n"); return 2; }
         cudaMemcpy(ob.data(),dob,N*8,cudaMemcpyDeviceToHost); cudaMemcpy(of.data(),dof,N*8,cudaMemcpyDeviceToHost);
         for(int k=0;k<N;++k){
-            double h = href::fun(xs[k],&c1,&c2,energy,isDark);
+            double h = href::fun(xs[k],&c1,&c2,es[k],isDark);
             total++; if(xs[k]<0.002) fwd++;
             if(std::isnan(ob[k]) || std::isnan(of[k])){ nan_flag++; continue; }   /* atan accurate-phase: host recompute path */
-            if(memcmp(&h,&ob[k],8)!=0){ pair_m[i][j][isDark]++; if(mism_block<5) printf("BLOCK mismatch t%d/t%d dark=%d r=%.17g e=%.17g host=%.17g dev=%.17g\n",(int)c1.type,(int)c2.type,isDark,xs[k],energy,h,ob[k]); mism_block++; }
+            if(memcmp(&h,&ob[k],8)!=0){ pair_m[i][j][isDark]++; if(mism_block<5) printf("BLOCK mismatch t%d/t%d dark=%d r=%.17g e=%.17g host=%.17g dev=%.17g\n",(int)c1.type,(int)c2.type,isDark,xs[k],es[k],h,ob[k]); mism_block++; }
             if(memcmp(&h,&of[k],8)!=0){ if(mism_fun<5) printf("FUN mismatch t%d/t%d dark=%d r=%.17g host=%.17g dev=%.17g\n",(int)c1.type,(int)c2.type,isDark,xs[k],h,of[k]); mism_fun++; }
         }
     }
