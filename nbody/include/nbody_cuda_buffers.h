@@ -44,12 +44,14 @@ extern "C" {
  * (start, count, child, etc.). */
 /* Phase-1 GPU offload of gauss_quad integrand evaluation.
  * Enable flag is set by nbMain when running with --use-gpu; Eval
- * returns 0 on success (out[] filled; NaN entries = recompute on CPU),
+ * evaluates fun(xs[i], energy = es[i]) for n nodes (the nodes may come
+ * from many different integrals) and returns 0. n == 0 is a probe:
+ * 0 means the offload is enabled and working on success (out[] filled; NaN entries = recompute on CPU),
  * nonzero -> caller must use the CPU path. */
 extern int nbCUDAPhase1Enable;
 extern int nbCUDAPhase1Force;   /* -1 default(GPU), 1 on, 0 off (--phase1-gpu) */
-int nbCUDAPhase1Eval(const double* xs, int n, const void* comp1, const void* comp2,
-                     double energy, int isDark, double* out);
+int nbCUDAPhase1Eval(const double* xs, const double* es, int n,
+                     const void* comp1, const void* comp2, int isDark, double* out);
 
 NBodyStatus_int nbCUDABuffersAlloc(struct NBodyCUDABuffers** outBuffers,
                                    int nbody,

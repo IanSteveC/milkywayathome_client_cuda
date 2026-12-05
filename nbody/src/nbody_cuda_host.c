@@ -835,8 +835,28 @@ NBodyStatus_int nbRunSystemCUDA(const NBodyCtx* ctx, NBodyState* st, const void*
         hb_t_prev = hb_t0;
     }
 
+    /* --progress: time-throttled step progress with ETA on stderr. */
+    const double prog_t0 = mwGetTime();
+    double prog_t_last = prog_t0;
+    const int prog_step0 = (int) st->step;   /* nonzero when resumed from a checkpoint */
+
     while (st->step < ctx->nStep)
     {
+        if (st->reportProgress)
+        {
+            const double now = mwGetTime();
+            const int done = (int) st->step - prog_step0;
+            if (now - prog_t_last >= 2.0 && done > 0)
+            {
+                const double el = now - prog_t0;
+                mw_printf("[progress] step %d/%d (%.1f%%)  elapsed %.0fs  ETA %.0fs\n",
+                          (int) st->step, (int) ctx->nStep,
+                          100.0 * st->step / ctx->nStep, el,
+                          el * (ctx->nStep - st->step) / done);
+                prog_t_last = now;
+            }
+        }
+
         if (nbStepSystemCUDA(ctx, st) != NBODY_SUCCESS)
         {
             mw_printf(NBODY_GPU_TAG " step %d/%d failed\n", (int) st->step, (int) ctx->nStep);

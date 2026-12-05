@@ -215,6 +215,7 @@ CUresult nbWinRadixSortPairs(void* d_keys_in, void* d_keys_out,
     X(nbCUDAMortonSeedRootKernel)       \
     X(nbCUDASummarizationClearKernel)   \
     X(nbCUDASortIdentityKernel)         \
+    X(nbCUDASortCopyKernel)             \
     X(nbCUDAWinSortHistKernel)          \
     X(nbCUDAWinSortScanKernel)          \
     X(nbCUDAWinSortScatterKernel)       \
@@ -225,7 +226,7 @@ CUresult nbWinRadixSortPairs(void* d_keys_in, void* d_keys_out,
     X(nbCUDAForceTreeKernel)            \
     X(nbCUDAExternalPotentialKernel)    \
     X(nbCUDAIntegrationKernel)         \
-    X(nbCUDAPhase1FunBlockKernel)
+    X(nbCUDAPhase1FunDedupKernel)
 
 #define NB_DECLARE_FN(k) extern CUfunction nbfn_##k;
 NB_KERNEL_LIST(NB_DECLARE_FN)

@@ -31,6 +31,9 @@ along with Milkyway@Home.  If not, see <http://www.gnu.org/licenses/>.
 extern "C" {
 #endif
 
+/* --progress: print throttled dwarf-generation progress to stderr. */
+extern int nbDwarfGenReportProgress;
+
 int nbGenerateMixedDwarf(lua_State* luaSt);
 void registerGenerateMixedDwarf(lua_State* luaSt);
 

@@ -34,6 +34,7 @@
 #include "nbody_cuda_buffers.h"
 #include "nbody_histogram.h"
 #include "nbody_types.h"
+#include "nbody_mixeddwarf.h"
 
 #if NBODY_OPENCL
   #include "nbody_cl.h"
@@ -433,6 +434,7 @@ static NBodyStatus nbReportResults(const NBodyCtx* ctx, const NBodyState* st, co
 
 int nbMain(const NBodyFlags* nbf)
 {
+    nbDwarfGenReportProgress = nbf->reportProgress;
 #if NBODY_CUDA
     if (nbf->useCUDA) nbCUDAPhase1Enable = 1;
     nbCUDAPhase1Force = nbf->phase1GPU;
