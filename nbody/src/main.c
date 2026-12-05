@@ -33,6 +33,7 @@
 #include "nbody_likelihood.h"
 #include "nbody_defaults.h"
 #include "nbody_potential.h"
+#include "nbody_grav.h"
 #include "milkyway_git_version.h"
 
 #ifdef _OPENMP
@@ -365,6 +366,12 @@ static mwbool nbReadParameters(const int argc, const char* argv[], NBodyFlags* n
         },
 
         {
+            "simd", '\0',
+            POPT_ARG_STRING, &nbf.simd,
+            0, "SIMD variant of the CPU force calculation: auto (default), none, avx2, avx512 or asimd", "VARIANT"
+        },
+
+        {
             "p", 'p',
             POPT_ARG_NONE, &params,
             0, "Unused dummy argument to satisfy primitive arguments the server sends", NULL
@@ -666,6 +673,11 @@ int main(int argc, const char* argv[])
 
     nbSetDefaultFlags(&nbf);
     if (nbSetNumThreads(nbf.numThreads))
+    {
+        mw_finish(EXIT_FAILURE);
+    }
+
+    if (nbf.simd && nbSetCPUSimd(nbf.simd))
     {
         mw_finish(EXIT_FAILURE);
     }

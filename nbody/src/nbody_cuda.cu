@@ -40,7 +40,19 @@
 #include <cstdlib>
 #include <cstdio>
 #include <climits>
+#include <cstring>
 #include <time.h>
+
+/* The native Windows HIP SDK (hipcc --genco) parses this TU against the
+ * MSVC UCRT headers, which have no clock_gettime. Only the host-side
+ * Morton profiling path calls it; map it onto timespec_get. */
+#if defined(_MSC_VER) && !defined(CLOCK_MONOTONIC)
+#  define CLOCK_MONOTONIC 1
+static inline int clock_gettime(int, struct timespec* ts)
+{
+    return timespec_get(ts, TIME_UTC) ? 0 : -1;
+}
+#endif
 
 /* Thrust + CUB for deterministic sorting in the Morton-code buildTree
  * path. CUB's DeviceRadixSort::SortPairs (with a Morton128 decomposer)
@@ -131,6 +143,19 @@
 #else
 #  define NBODY_SYNC_LOADD(arr, idx) ((arr)[idx])
 #  define NBODY_SYNC_LOADI(arr, idx) ((arr)[idx])
+#endif
+
+/* Quiet NaN for the device-side readiness/"missing" sentinels. HIP's
+ * device nan() (__clang_hip_math.h in the Windows HIP SDK 7.2, clang 21)
+ * builds the bits with `0xFFF << 51` on a 32-bit int -- undefined
+ * behaviour, and clang drops the stores entirely. The sentinels then
+ * never appear, cells are read before they are ready, and quadrupole
+ * moments come out wrong and different every run. __builtin_nan("")
+ * is the same 0x7FF8000000000000 a correct nan("") returns. */
+#if defined(__HIP__)
+#  define NB_DEV_NAN() __builtin_nan("")
+#else
+#  define NB_DEV_NAN() nan("")
 #endif
 
 /* Wrap a cudaError_t check: log the error site and return CUDA_ERROR
@@ -332,6 +357,12 @@ struct NBodyCUDABuffers
      * runtime; Morton is now the default tree builder. */
     Morton128* d_morton;              /* per-body 128-bit Morton key, size nbody */
     int*    d_sortedIdx;              /* sort permutation, size nbody */
+    int     sortedIdxValid;           /* 1 when the last tree build was Morton
+                                       * (d_sortedIdx holds this step's order) */
+
+    /* forceTree interaction lists (allocated by the launcher) */
+    int*    d_ilist;
+    size_t  ilistInts;
 
     /* Per-level work queues, double-buffered. Max cells per level is
      * bounded by nbody (a level can't have more cells than bodies) and
@@ -1008,6 +1039,7 @@ extern "C" void nbCUDABuffersFree(struct NBodyCUDABuffers* buffers)
     /* Morton-path scratch (NULL-safe). */
     if (buffers->d_morton)             cudaFree(buffers->d_morton);
     if (buffers->d_sortedIdx)          cudaFree(buffers->d_sortedIdx);
+    if (buffers->d_ilist)              cudaFree(buffers->d_ilist);
     if (buffers->d_lvlInCells)         cudaFree(buffers->d_lvlInCells);
     if (buffers->d_lvlInStart)         cudaFree(buffers->d_lvlInStart);
     if (buffers->d_lvlInEnd)           cudaFree(buffers->d_lvlInEnd);
@@ -1754,8 +1786,14 @@ extern "C" NBodyStatus_int nbCUDALaunchBuildTreeClear(struct NBodyCUDABuffers* b
 #if !defined(NBODY_CUDA_DRIVER_API)
 #include "nbody_cuda_crlibm_exp.cuh"
 #include "nbody_cuda_crlibm_atan.cuh"
-static __device__ double nb_p1_atan(double x){ int u=0; double v=cuda_crlibm_atan_rn(x,&u); return u ? nan("") : v; }
+static __device__ double nb_p1_atan(double x){ int u=0; double v=cuda_crlibm_atan_rn(x,&u); return u ? NB_DEV_NAN() : v; }
 namespace nbp1 {
+/* push/pop rather than a bare #undef: on MSVC's UCRT stderr exists only
+ * as a macro (glibc also declares a variable), so #undef would lose it. */
+#pragma push_macro("stderr")
+#pragma push_macro("fprintf")
+#undef stderr
+#undef fprintf
 #define NB_P1_QUAL __device__
 #define fprintf(f, ...) printf(__VA_ARGS__)
 #define stderr 0
@@ -1774,135 +1812,130 @@ namespace nbp1 {
 #undef set_model_params
 #undef stderr
 #undef fprintf
+#pragma pop_macro("fprintf")
+#pragma pop_macro("stderr")
 #undef NB_P1_QUAL
 }
 
-/* Block-per-node variant: 29 lanes evaluate the independent
- * potential/density sub-terms of fun() in parallel; lane 0 combines
- * them with the exact CPU stencil arithmetic (same coefficients, same
- * summation order, h = 0.001). Kernel wall drops from the SUM of the
- * ~29 serial evaluations to the SLOWEST single one. Bit-exact:
- * validated against the host fun() in the standalone harness. */
+/* Phase-1 integrand fun(ri, energy) on the GPU, one value per node.
+ *
+ * fun() combines 29 stencil terms (v1.97 CPU code, nbody_math_funcs.c
+ * first_derivative/second_derivative with h = 0.001: centered 5-point
+ * stencils when ri >= 2h, forward ones over ri .. ri+4h otherwise, so no
+ * probe goes negative). They are only 15 distinct evaluations: the
+ * first- and second-derivative stencils probe the same five radii, and
+ * the denominator's potential at ri is one of them. Each slot uses the
+ * exact radius expression of the CPU stencil, so a shared value is
+ * bit-identical to what the duplicate term computes:
+ *   centered (ri >= 2h): j = 0..4 -> ri-2h, ri-h, ri, ri+h, ri+2h
+ *   forward  (ri <  2h): j = 0..4 -> ri, ri+h, ri+2h, ri+3h, ri+4h
+ *   slot s = 5*kind + j, kind 0 = potential(c1), 1 = potential(c2),
+ *   2 = density(component per isDark)
+ * A block is 15 warps x 32 nodes; warp s evaluates slot s for its 32
+ * nodes, so every warp runs ONE function on ONE component without
+ * divergence. Warp 0 then combines the terms with the exact CPU stencil
+ * arithmetic (same coefficients and summation order). Validated
+ * bit-exact against the host fun() (the earlier one-warp-per-node kernel
+ * evaluated all 29 terms, mixing the three functions in each warp: the
+ * same results at less than half the throughput).
+ *
+ * Each lane picks its (function, component, radius) and then makes ONE
+ * call per function; NB_P1_FLATTEN inlines the whole call tree. Out of
+ * line, get_density/get_potential are ~20k instructions and the AMDGPU
+ * compiler (ROCm 7.2, clang 21/22) relaxes their far branches through
+ * s[30:31] -- the return address -- without saving it: a lane that takes
+ * such a branch never returns and the kernel spins forever (seen with
+ * Plummer, NFW and General Hernquist dwarfs). Inlined, there is no return
+ * address to corrupt.
+ *
+ * es[] carries a per-node energy, so one launch can hold the nodes of a
+ * whole batch of dist_fun integrals (see nbody_mixeddwarf.c). */
 #if defined(__HIP__)
 #  define NB_P1_FLATTEN __attribute__((flatten))
 #else
 #  define NB_P1_FLATTEN
 #endif
-extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunBlockKernel(
-    const double* __restrict__ xs, int n,
-    nbp1::Dwarf c1, nbp1::Dwarf c2, double energy, int isDark,
+#define NB_P1_SLOTS 15
+#define NB_P1_NODES_PER_BLOCK 32
+extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunDedupKernel(
+    const double* __restrict__ xs, const double* __restrict__ es, int n,
+    nbp1::Dwarf c1, nbp1::Dwarf c2, int isDark,
     double* __restrict__ out)
 {
-    const int node = blockIdx.x;
-    if (node >= n) return;
-    const double ri = xs[node];
+    __shared__ double sv[NB_P1_SLOTS][NB_P1_NODES_PER_BLOCK];
+    const int slot = (int) threadIdx.x / NB_P1_NODES_PER_BLOCK;
+    const int ln   = (int) threadIdx.x % NB_P1_NODES_PER_BLOCK;
+    const int node = (int) blockIdx.x * NB_P1_NODES_PER_BLOCK + ln;
     const double h  = 0.001;
-    const nbp1::Dwarf* dc = isDark ? &c2 : &c1;
-    __shared__ double ev[29];
 
-    /* v1.97 CPU stencils: centered 5-point when ri >= 2h, otherwise a
-     * forward 5-point stencil over (x, x+h, .., x+4h) so no probe goes
-     * negative (nbody_math_funcs.c first_derivative/second_derivative).
-     * ri is block-uniform, so this branch never diverges. */
-    const int centered = (ri >= 2.0 * h);
-
-    const int l = threadIdx.x;
-    if (l < 29)
+    if (node < n)
     {
-        /* Pick this lane's (function, component, radius), then make ONE
-         * call. The radius expressions are exactly the CPU stencils'.
-         * A single call site lets NB_P1_FLATTEN inline get_potential and
-         * get_density into this kernel. Out of line, get_density is
-         * ~22k instructions on gfx1100-gfx1103, and the AMDGPU compiler
-         * (ROCm 7.2.1) relaxes its far branches through s[30:31] -- the
-         * return address -- without restoring it. A lane that takes such
-         * a branch never returns and the kernel spins forever (Plummer
-         * dwarfs, i.e. every 1.97 orbit-fitting task). Inlined, there is
-         * no return address to corrupt.
-         *
-         * clang's flatten is NOT recursive: it inlines this kernel's
-         * direct callees only. UpperIncompleteGammaFunc (called from the
-         * inlined get_potential) and the two get_potential calls made by
-         * nbp1::potential() in the diff == 0 fallback below stay out of
-         * line. They are below the short-branch range on every target
-         * today; tools/check_hip_longjump.py (run by build_hip.sh and
-         * build_hip_win.sh) fails the build if any out-of-line device
-         * function ever gets a long jump through its return address. */
-        const nbp1::Dwarf* m = &c1;
-        double r = ri;
-        int kind = -1;   /* 0 potential, 1 density, -1 unused lane */
+        const double ri = xs[node];
+        const int centered = (ri >= 2.0 * h);
+        const int kind = slot / 5;
+        const int j    = slot % 5;
+        const nbp1::Dwarf* m = (kind == 0) ? &c1 : (kind == 1) ? &c2 : (isDark ? &c2 : &c1);
+        double r;
         if (centered)
         {
-            switch (l) {
-                /* pot c1 / c2, 1st-derivative points (p1..p4 order) */
-                case 0:  m = &c1; r = (ri - 2.0 * h); kind = 0; break;
-                case 1:  m = &c1; r = (ri - h); kind = 0; break;
-                case 2:  m = &c1; r = (ri + 2.0 * h); kind = 0; break;
-                case 3:  m = &c1; r = (ri + h); kind = 0; break;
-                case 4:  m = &c2; r = (ri - 2.0 * h); kind = 0; break;
-                case 5:  m = &c2; r = (ri - h); kind = 0; break;
-                case 6:  m = &c2; r = (ri + 2.0 * h); kind = 0; break;
-                case 7:  m = &c2; r = (ri + h); kind = 0; break;
-                /* pot c1 / c2, 2nd-derivative points (p1..p5 order) */
-                case 8:  m = &c1; r = (ri + 2.0 * h); kind = 0; break;
-                case 9:  m = &c1; r = (ri + h); kind = 0; break;
-                case 10: m = &c1; r = (ri); kind = 0; break;
-                case 11: m = &c1; r = (ri - h); kind = 0; break;
-                case 12: m = &c1; r = (ri - 2.0 * h); kind = 0; break;
-                case 13: m = &c2; r = (ri + 2.0 * h); kind = 0; break;
-                case 14: m = &c2; r = (ri + h); kind = 0; break;
-                case 15: m = &c2; r = (ri); kind = 0; break;
-                case 16: m = &c2; r = (ri - h); kind = 0; break;
-                case 17: m = &c2; r = (ri - 2.0 * h); kind = 0; break;
-                /* density (component per isDark), 1st then 2nd points */
-                case 18: m = dc; r = (ri - 2.0 * h); kind = 1; break;
-                case 19: m = dc; r = (ri - h); kind = 1; break;
-                case 20: m = dc; r = (ri + 2.0 * h); kind = 1; break;
-                case 21: m = dc; r = (ri + h); kind = 1; break;
-                case 22: m = dc; r = (ri + 2.0 * h); kind = 1; break;
-                case 23: m = dc; r = (ri + h); kind = 1; break;
-                case 24: m = dc; r = (ri); kind = 1; break;
-                case 25: m = dc; r = (ri - h); kind = 1; break;
-                case 26: m = dc; r = (ri - 2.0 * h); kind = 1; break;
-                /* potential at ri for the denominator */
-                case 27: m = &c1; r = ri; kind = 0; break;
-                case 28: m = &c2; r = ri; kind = 0; break;
+            switch (j) {
+                case 0:  r = (ri - 2.0 * h); break;
+                case 1:  r = (ri - h); break;
+                case 2:  r = (ri); break;
+                case 3:  r = (ri + h); break;
+                default: r = (ri + 2.0 * h); break;
             }
         }
         else
         {
-            /* forward stencil: f0..f4 at x + k*h, k = 0..4. The CPU's
-             * first_ and second_derivative probe the same five points, so
-             * one evaluation per point serves both (pure functions). */
-            switch (l) {
-                case 0:  m = &c1; r = ri; kind = 0; break;
-                case 1:  m = &c1; r = ri + h; kind = 0; break;
-                case 2:  m = &c1; r = ri + 2.0 * h; kind = 0; break;
-                case 3:  m = &c1; r = ri + 3.0 * h; kind = 0; break;
-                case 4:  m = &c1; r = ri + 4.0 * h; kind = 0; break;
-                case 5:  m = &c2; r = ri; kind = 0; break;
-                case 6:  m = &c2; r = ri + h; kind = 0; break;
-                case 7:  m = &c2; r = ri + 2.0 * h; kind = 0; break;
-                case 8:  m = &c2; r = ri + 3.0 * h; kind = 0; break;
-                case 9:  m = &c2; r = ri + 4.0 * h; kind = 0; break;
-                case 10: m = dc; r = ri; kind = 1; break;
-                case 11: m = dc; r = ri + h; kind = 1; break;
-                case 12: m = dc; r = ri + 2.0 * h; kind = 1; break;
-                case 13: m = dc; r = ri + 3.0 * h; kind = 1; break;
-                case 14: m = dc; r = ri + 4.0 * h; kind = 1; break;
-                /* potential at ri for the denominator */
-                case 27: m = &c1; r = ri; kind = 0; break;
-                case 28: m = &c2; r = ri; kind = 0; break;
-                default:  break;
+            switch (j) {
+                case 0:  r = ri; break;
+                case 1:  r = ri + h; break;
+                case 2:  r = ri + 2.0 * h; break;
+                case 3:  r = ri + 3.0 * h; break;
+                default: r = ri + 4.0 * h; break;
             }
         }
-        double v = 0.0;
-        if (kind == 0)      v = nbp1::get_potential(m, r);
-        else if (kind == 1) v = nbp1::get_density(m, r);
-        ev[l] = v;
+        /* one call site per function (far-branch note above) */
+        double v;
+        if (kind < 2) v = nbp1::get_potential(m, r);
+        else          v = nbp1::get_density(m, r);
+        sv[slot][ln] = v;
     }
     __syncthreads();
-    if (l != 0) return;
+    if (slot != 0 || node >= n) return;
+
+    const double ri = xs[node];
+    const double energy = es[node];
+    const int centered = (ri >= 2.0 * h);
+    double ev[29];
+#define NB_P1_SV(kind, j) sv[5 * (kind) + (j)][ln]
+    if (centered)
+    {
+        /* the CPU stencils' term order: first_derivative p1..p4 at
+         * ri-2h, ri-h, ri+2h, ri+h; second_derivative p1..p5 at ri+2h ..
+         * ri-2h. Here j = 0..4 is ri-2h .. ri+2h. */
+        ev[0]  = NB_P1_SV(0, 0); ev[1]  = NB_P1_SV(0, 1); ev[2]  = NB_P1_SV(0, 4); ev[3]  = NB_P1_SV(0, 3);
+        ev[4]  = NB_P1_SV(1, 0); ev[5]  = NB_P1_SV(1, 1); ev[6]  = NB_P1_SV(1, 4); ev[7]  = NB_P1_SV(1, 3);
+        ev[8]  = NB_P1_SV(0, 4); ev[9]  = NB_P1_SV(0, 3); ev[10] = NB_P1_SV(0, 2); ev[11] = NB_P1_SV(0, 1); ev[12] = NB_P1_SV(0, 0);
+        ev[13] = NB_P1_SV(1, 4); ev[14] = NB_P1_SV(1, 3); ev[15] = NB_P1_SV(1, 2); ev[16] = NB_P1_SV(1, 1); ev[17] = NB_P1_SV(1, 0);
+        ev[18] = NB_P1_SV(2, 0); ev[19] = NB_P1_SV(2, 1); ev[20] = NB_P1_SV(2, 4); ev[21] = NB_P1_SV(2, 3);
+        ev[22] = NB_P1_SV(2, 4); ev[23] = NB_P1_SV(2, 3); ev[24] = NB_P1_SV(2, 2); ev[25] = NB_P1_SV(2, 1); ev[26] = NB_P1_SV(2, 0);
+    }
+    else
+    {
+        for (int q = 0; q < 5; ++q)
+        {
+            ev[q]      = NB_P1_SV(0, q);
+            ev[5 + q]  = NB_P1_SV(1, q);
+            ev[10 + q] = NB_P1_SV(2, q);
+        }
+        for (int q = 15; q < 27; ++q) ev[q] = 0.0;   /* unused */
+    }
+    /* potential at ri for the denominator: centered j = 2, forward j = 0 */
+    ev[27] = centered ? NB_P1_SV(0, 2) : NB_P1_SV(0, 0);
+    ev[28] = centered ? NB_P1_SV(1, 2) : NB_P1_SV(1, 0);
+#undef NB_P1_SV
 
     /* ---- combine: EXACT transcription of the CPU arithmetic ---- */
     double first_deriv_psi, second_deriv_psi, first_deriv_density, second_deriv_density;
@@ -1952,13 +1985,6 @@ extern "C" __global__ NB_P1_FLATTEN void nbCUDAPhase1FunBlockKernel(
     out[node] = dsqden_dpsisq * denominator;
 }
 
-/* Per-thread variant (one node per thread, calls nbp1::fun directly).
- * Never launched by the app: it exists for tools/phase1_harness, which
- * carries its own copy. It is compiled only on request because its many
- * call sites keep get_density alive as an out-of-line function, which on
- * gfx1100-gfx1103 is the function with the return-address-clobbering
- * long jumps described above. */
-#if defined(NBODY_PHASE1_FUN_KERNEL)
 extern "C" __global__ void nbCUDAPhase1FunKernel(
     const double* __restrict__ xs, int n,
     nbp1::Dwarf c1, nbp1::Dwarf c2, double energy, int isDark,
@@ -1967,15 +1993,14 @@ extern "C" __global__ void nbCUDAPhase1FunKernel(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = nbp1::fun(xs[i], &c1, &c2, energy, isDark);
 }
-#endif /* NBODY_PHASE1_FUN_KERNEL */
 
 /* set from nbMain when the app runs with --use-gpu */
 extern "C" { int nbCUDAPhase1Enable = 0; }
 extern "C" { int nbCUDAPhase1Force = -1; }
 
-extern "C" int nbCUDAPhase1Eval(const double* xs, int n,
+extern "C" int nbCUDAPhase1Eval(const double* xs, const double* es, int n,
                                 const void* c1, const void* c2,
-                                double energy, int isDark, double* out)
+                                int isDark, double* out)
 {
     static double* d_x = NULL; static double* d_o = NULL; static int cap = 0; static int broken = 0;
     static int policy = -2;   /* -2 undecided, 0 declined, 1 offload */
@@ -2000,18 +2025,22 @@ extern "C" int nbCUDAPhase1Eval(const double* xs, int n,
         }
     }
     if (policy != 1) return -1;
-    if (broken || n <= 0) return -1;
+    if (broken || n < 0) return -1;
+    if (n == 0) return 0;   /* probe: offload available */
     if (n > cap) {
         if (d_x) cudaFree(d_x);
         if (d_o) cudaFree(d_o);
         cap = n * 2 + 256;
-        if (cudaMalloc((void**)&d_x, (size_t)cap*8) != cudaSuccess ||
+        if (cudaMalloc((void**)&d_x, (size_t)cap*16) != cudaSuccess ||
             cudaMalloc((void**)&d_o, (size_t)cap*8) != cudaSuccess) { broken = 1; return -1; }
     }
-    if (cudaMemcpy(d_x, xs, (size_t)n*8, cudaMemcpyHostToDevice) != cudaSuccess) { broken = 1; return -1; }
+    /* d_x holds xs[0..cap) then es[0..cap) */
+    if (cudaMemcpy(d_x, xs, (size_t)n*8, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_x + cap, es, (size_t)n*8, cudaMemcpyHostToDevice) != cudaSuccess) { broken = 1; return -1; }
     nbp1::Dwarf a, b;
     memcpy(&a, c1, sizeof(a)); memcpy(&b, c2, sizeof(b));
-    nbCUDAPhase1FunBlockKernel<<<n, 32>>>(d_x, n, a, b, energy, isDark, d_o);
+    nbCUDAPhase1FunDedupKernel<<<(n + NB_P1_NODES_PER_BLOCK - 1) / NB_P1_NODES_PER_BLOCK,
+                                 NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK>>>(d_x, d_x + cap, n, a, b, isDark, d_o);
     if (cudaGetLastError() != cudaSuccess) { broken = 1; return -1; }
     if (cudaMemcpy(out, d_o, (size_t)n*8, cudaMemcpyDeviceToHost) != cudaSuccess) { broken = 1; return -1; }
     return 0;
@@ -2022,20 +2051,23 @@ extern "C" int nbCUDAPhase1Eval(const double* xs, int n,
  * reads sizes from kernel metadata), so no device-type mirror needed. */
 extern "C" { int nbCUDAPhase1Enable = 0; }
 extern "C" { int nbCUDAPhase1Force = -1; }
-extern "C" int nbCUDAPhase1Eval(const double* xs, int n, const void* c1, const void* c2,
-                                double energy, int isDark, double* out)
+extern "C" int nbCUDAPhase1Eval(const double* xs, const double* es, int n,
+                                const void* c1, const void* c2,
+                                int isDark, double* out)
 {
     static CUdeviceptr d_x = 0, d_o = 0; static int cap = 0; static int broken = 0;
     static int policy = -2;
     if (policy == -2) {
-        policy = (nbCUDAPhase1Force == 0) ? 0 : 1;   /* CUDA: default on */
+        policy = (nbCUDAPhase1Force == 0) ? 0 : 1;   /* default on */
         if (nbCUDAPhase1Force == 1)
             fprintf(stderr, "[nbody] phase-1 GPU offload forced on (--phase1-gpu=1)\n");
         else if (nbCUDAPhase1Force == 0)
             fprintf(stderr, "[nbody] phase-1 GPU offload forced off (--phase1-gpu=0)\n");
     }
-    if (policy != 1 || broken || n <= 0) return -1;
+    if (policy != 1 || broken || n < 0) return -1;
     if (nbCudaLoadModule()) { broken = 1; return -1; }
+    if (n == 0) return 0;   /* probe: offload available */
+
     static double* h_in = NULL; static double* h_out = NULL;
     if (n > cap) {
         if (d_x) cuMemFree(d_x);
@@ -2043,28 +2075,42 @@ extern "C" int nbCUDAPhase1Eval(const double* xs, int n, const void* c1, const v
         if (h_in)  cuMemFreeHost(h_in);
         if (h_out) cuMemFreeHost(h_out);
         cap = n * 2 + 256;
-        /* pinned staging + async copies + one stream sync per call:
-         * the same path the CUDA runtime's cudaMemcpy takes
-         * internally. The raw synchronous cuMemcpyDtoH costs ~214us
-         * per call vs ~95us this way; phase-1 makes ~575k calls, so
-         * the difference is ~70s of wall clock on this WU. */
-        if (cuMemAlloc(&d_x, (size_t)cap*8) != CUDA_SUCCESS ||
+        /* h_in / d_x hold xs[0..n) followed by es[0..n) */
+        if (cuMemAlloc(&d_x, (size_t)cap*16) != CUDA_SUCCESS ||
             cuMemAlloc(&d_o, (size_t)cap*8) != CUDA_SUCCESS ||
-            cuMemHostAlloc((void**)&h_in,  (size_t)cap*8, 0) != CUDA_SUCCESS ||
+            cuMemHostAlloc((void**)&h_in,  (size_t)cap*16, 0) != CUDA_SUCCESS ||
             cuMemHostAlloc((void**)&h_out, (size_t)cap*8, 0) != CUDA_SUCCESS)
         { broken = 1; return -1; }
     }
     memcpy(h_in, xs, (size_t)n*8);
-    if (cuMemcpyHtoDAsync(d_x, h_in, (size_t)n*8, 0) != CUDA_SUCCESS) { broken = 1; return -1; }
-    void* params[] = { &d_x, &n, (void*)c1, (void*)c2, &energy, &isDark, &d_o, NULL };
-    if (cuLaunchKernel(nbfn_nbCUDAPhase1FunBlockKernel,
-                       (unsigned)n, 1, 1, 32, 1, 1, 0, 0, params, NULL) != CUDA_SUCCESS)
+    memcpy(h_in + n, es, (size_t)n*8);
+#if defined(NBODY_HIP_DRIVER_API)
+    /* HIP: hipHostMalloc memory is mapped into the device address space,
+     * so the kernel reads its inputs and writes its results straight
+     * through the pinned buffers. A phase-1 call is latency-bound, and on
+     * Windows the copy-in and copy-out each cost about one ~100 us round
+     * trip: zero-copy halves the cost of a call. */
+    CUdeviceptr k_x = (CUdeviceptr)(uintptr_t)h_in;
+    CUdeviceptr k_o = (CUdeviceptr)(uintptr_t)h_out;
+#else
+    /* CUDA: cuMemHostAlloc(.., 0) memory isn't device-mapped; copy. */
+    CUdeviceptr k_x = d_x, k_o = d_o;
+    if (cuMemcpyHtoDAsync(d_x, h_in, (size_t)n*16, 0) != CUDA_SUCCESS) { broken = 1; return -1; }
+#endif
+    CUdeviceptr k_e = (CUdeviceptr)((uintptr_t)k_x + (uintptr_t)n * 8);   /* void* on HIP */
+    void* params[] = { &k_x, &k_e, &n, (void*)c1, (void*)c2, &isDark, &k_o, NULL };
+    /* 15 warps x 32 nodes per block (NB_P1_SLOTS x NB_P1_NODES_PER_BLOCK) */
+    if (cuLaunchKernel(nbfn_nbCUDAPhase1FunDedupKernel,
+                       (unsigned)((n + 31) / 32), 1, 1, 15 * 32, 1, 1, 0, 0, params, NULL) != CUDA_SUCCESS)
     { broken = 1; return -1; }
+#if !defined(NBODY_HIP_DRIVER_API)
     if (cuMemcpyDtoHAsync(h_out, d_o, (size_t)n*8, 0) != CUDA_SUCCESS) { broken = 1; return -1; }
+#endif
     if (cuStreamSynchronize(0) != CUDA_SUCCESS) { broken = 1; return -1; }
     memcpy(out, h_out, (size_t)n*8);
     return 0;
 }
+
 #endif
 
 #if (!defined(NBODY_CUDA_DRIVER_API) && !defined(__HIP__)) || defined(NBODY_HIP_GENCO)
@@ -2763,6 +2809,7 @@ extern "C" NBodyStatus_int nbCUDABuildTreeMorton(struct NBodyCUDABuffers* buffer
         fprintf(stderr, NBODY_GPU_TAG " morton stream sync: %s\n", cudaGetErrorString(err));
         return NBODY_CUDA_ERROR;
     }
+    buffers->sortedIdxValid = 1;
     if (doProfile) { syncNow(); clock_gettime(CLOCK_MONOTONIC, &t3); }
     /* Phases 1-4 were captured; t2 == t3 is fine for the legacy
      * profile output below. */
@@ -2806,7 +2853,7 @@ extern "C" __global__ void nbCUDASummarizationClearKernel(double* __restrict__ d
     int k = (bottom & (-NBODY_GPU_WARPSIZE)) + (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (k < bottom) k += inc;
 
-    const double nanD = nan("");
+    const double nanD = NB_DEV_NAN();
     while (k < nNode)
     {
         d_mass[k]  = -1.0;
@@ -2910,6 +2957,22 @@ extern "C" __global__ void nbCUDASortIdentityKernel(int* __restrict__ d_sort, in
     }
 }
 
+/* Morton permutation: d_sort[i] = d_sortedIdx[i] (the body order the
+ * Morton tree build already produced), so each warp of the force walk
+ * gets spatially adjacent bodies. */
+extern "C" __global__ void nbCUDASortCopyKernel(int* __restrict__ d_sort,
+                                                const int* __restrict__ d_sortedIdx,
+                                                int nbody)
+{
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x;
+         i < nbody;
+         i += stride)
+    {
+        d_sort[i] = d_sortedIdx[i];
+    }
+}
+
 /* Serial top-down DFS sort: one thread, iterative stack-based walk
  * from root down. Produces a permutation of [0,nbody) where bodies
  * appear in tree-traversal order (siblings adjacent → spatial
@@ -2997,11 +3060,35 @@ extern "C" NBodyStatus_int nbCUDALaunchSort(struct NBodyCUDABuffers* buffers,
     const int block = NBODY_CUDA_BLOCK;
     const int grid  = buffers->numSMs > 0 ? buffers->numSMs : 1;
 
-    /* Identity permutation. Spatial sort tested but produced large
-     * per-metric divergence (different warp body groupings → different
-     * accept-vote outcomes → different per-body forces). Identity is
-     * the deterministic baseline. */
-    NB_LAUNCH(nbCUDASortIdentityKernel, grid, block, buffers->d_sort, nbody);
+    /* Body order for the force walk. Every lane of nbCUDAForceTreeKernel
+     * makes its own open/accept decisions (lane_skip_depth) and sums its
+     * own interactions in tree order, so a body's force does not depend
+     * on which bodies share its warp: any permutation gives bit-identical
+     * results. (An early spatial-sort attempt diverged because warps then
+     * shared a single accept vote; that is no longer the case.)
+     *
+     * The order only sets cost. With identity order a warp holds 32
+     * bodies scattered over the whole dwarf and walks the union of their
+     * interaction lists; with the Morton order from the tree build the
+     * 32 bodies are neighbours and their walks nearly coincide. Measured
+     * on gfx1100 (40k bodies): forceTree 41 -> 8.4 ms/step, likelihood
+     * unchanged to the last digit.
+     *
+     * NBODY_FORCE_ORDER=identity restores the old order for debugging. */
+    static int useIdentity = -1;
+    if (useIdentity < 0) {
+        const char* env = getenv("NBODY_FORCE_ORDER");
+        useIdentity = (env && strcmp(env, "identity") == 0) ? 1 : 0;
+    }
+    if (!useIdentity && buffers->sortedIdxValid && buffers->d_sortedIdx)
+    {
+        NB_LAUNCH(nbCUDASortCopyKernel, grid, block, buffers->d_sort,
+                  (const int*) buffers->d_sortedIdx, nbody);
+    }
+    else
+    {
+        NB_LAUNCH(nbCUDASortIdentityKernel, grid, block, buffers->d_sort, nbody);
+    }
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         fprintf(stderr, NBODY_GPU_TAG " sortIdentity launch: %s\n", cudaGetErrorString(e));
@@ -3182,9 +3269,9 @@ extern "C" __global__ void nbCUDABuildTreeKernel(double* __restrict__ d_posX,
                              * a real body's position. */
                             if (cell > nbody)
                             {
-                                d_posX[cell] = nan("");
-                                d_posY[cell] = nan("");
-                                d_posZ[cell] = nan("");
+                                d_posX[cell] = NB_DEV_NAN();
+                                d_posY[cell] = NB_DEV_NAN();
+                                d_posZ[cell] = NB_DEV_NAN();
                                 __threadfence();
                             }
 
@@ -3313,6 +3400,7 @@ extern "C" NBodyStatus_int nbCUDALaunchBuildTree(struct NBodyCUDABuffers* buffer
             return nbCUDABuildTreeMorton(buffers, nbody, nNode);
         }
     }
+    buffers->sortedIdxValid = 0;   /* legacy builder: no Morton order */
 
     const int block = NBODY_CUDA_BLOCK;
     /* OpenCL ws->blocks[2] = 2 * maxCompUnits; mirror that here. */
@@ -3558,7 +3646,7 @@ extern "C" __global__ void nbCUDASummarizationKernel(double* __restrict__ d_posX
                 {
                     /* Mark "not yet computed" for the quadMoments
                      * pass; that kernel keys off isnan(quadXX[k]). */
-                    d_quadXX[k] = nan("");
+                    d_quadXX[k] = NB_DEV_NAN();
                 }
 
                 __threadfence();  /* Make data visible before publishing the mass. */
@@ -3733,7 +3821,7 @@ extern "C" __global__ void nbCUDAQuadMomentsKernel(double* __restrict__ d_posX,
                             qc_chz[j] = d_posZ[ch];
                             qc_chw[j] = d_masses[ch];
                             /* NaN for child quad → "no quad recurrence". */
-                            qc_qxx[j] = nan("");
+                            qc_qxx[j] = NB_DEV_NAN();
                         }
                         else /* isCell */
                         {
@@ -3758,7 +3846,7 @@ extern "C" __global__ void nbCUDAQuadMomentsKernel(double* __restrict__ d_posX,
                                  * mark slot to fill in poll. */
                                 child[NBODY_CUDA_BLOCK * missing + threadIdx.x] = ch;
                                 ++missing;
-                                qc_qxx[j] = nan("missing");
+                                qc_qxx[j] = NB_DEV_NAN();
                             }
                         }
                         ++j;
@@ -4032,7 +4120,118 @@ __device__ __constant__ double kSecondHalfBranch = -1024.0;
  * lives in d_critRadii[], so this kernel never references `theta`
  * directly. USE_QUAD is a runtime flag (`useQuad`); the shared quad
  * stack arrays are always allocated but only loaded/used when the flag
- * is set. USE_EXTERNAL_POTENTIAL is dropped — that lives in Phase 5b. */
+ * is set. USE_EXTERNAL_POTENTIAL is dropped — that lives in Phase 5b.
+ *
+ * Walk, then evaluate: the warp walks the union of its lanes' trees
+ * (cheap compares only) and each lane appends the nodes it accepts to
+ * its own list in d_ilist; nbFtEvalList then evaluates every lane's
+ * list in order, so each lane still sums exactly its own interactions in
+ * tree order (bit-identical to evaluating them during the walk). The
+ * split matters for cost: neighbouring bodies accept a region at
+ * different tree levels, so during the walk only ~45% of lanes accepted
+ * any given node (OCS WU) and the FP64-heavy accept block ran for the
+ * rest idle; working through per-lane lists keeps lanes busy until the
+ * shortest list ends. Lists are flushed when one fills (ilistCap). */
+
+/* Evaluate the interactions a lane recorded during the tree walk, in
+ * recording order (= the CPU's tree order). The body of the loop is the
+ * walk's former accept block, unchanged. Every lane works through its
+ * OWN list, so all lanes are busy until the shortest list ends; inside
+ * the walk, the accept block ran once per visited node for whichever
+ * lanes accepted it (measured ~45% of lanes on the OCS WU). */
+__device__ __forceinline__ void nbFtEvalList(
+    const int* __restrict__ myList, int cnt,
+    double px, double py, double pz, int tp, int nbody,
+    const double* __restrict__ d_cellPacked,
+    const int* __restrict__ d_eps2idx,
+    const double* s_eps2, int eps2Size, double eps2Min, int useQuad,
+    double& ax, double& ay, double& az)
+{
+    int maxCnt = cnt;
+    for (int off = NBODY_GPU_WARPSIZE / 2; off > 0; off >>= 1)
+        maxCnt = max(maxCnt, __shfl_xor_sync(NBODY_WARP_FULLMASK, maxCnt, off));
+    for (int e = 0; e < maxCnt; ++e)
+    {
+        if (e < cnt)
+        {
+            const int n = myList[(size_t) e * NBODY_GPU_WARPSIZE];
+            const double* pm = d_cellPacked + (size_t) n * 16;
+            const double nm_loc = pm[3];
+            const double dx = pm[0] - px;
+            const double dy = pm[1] - py;
+            const double dz = pm[2] - pz;
+            double rSq = dx*dx + dy*dy + dz*dz;
+            const bool isBody = (n < nbody);
+
+            /* Single-particle (body or accepted cell)
+             * Plummer-softened gravity contribution.
+             * Separate ops (no fma) to bit-match CPU's
+             *   acc0.x += mor3 * dr.x;
+             * which compiles to mulsd+addsd under SSE2.
+             *
+             * v71: match CPU's TWO-divisions form exactly:
+             *   drab = sqrt(drSq); phii = Mass/drab; mor3 = phii/drSq
+             * Previous form `Mass / (rSq * r)` is 1 mul + 1 div,
+             * which differs from CPU's 2 div by ~1 ULP per cell
+             * visit. Compounds over thousands of cells per body
+             * per step over 64673 steps. */
+            /* v1.97 per-type softening, mirrors CPU nbGravity:
+             * a cell uses ctx->eps2_min; a body uses
+             * eps2_array[q_index * eps2_size + p_index] with
+             * q = visited node, p = this body (tp). */
+            const double eps2 = isBody
+                              ? s_eps2[__ldg(&d_eps2idx[n]) * eps2Size + tp]
+                              : eps2Min;
+            rSq += eps2;
+            const double r    = sqrt(rSq);
+            const double phii = nm_loc / r;
+            const double ai   = phii / rSq;
+
+            ax += ai * dx;
+            ay += ai * dy;
+            az += ai * dz;
+
+            if (useQuad && n >= nbody)
+            {
+                /* Quad components live at d_cellPacked
+                 * offset n*16 + 5..10, the line pm points
+                 * into. NaN-check stays as defense against
+                 * partial-init in any cell. */
+                const double* qp = d_cellPacked + (size_t)n * 16 + 5;
+                const double q_xx = qp[0];
+                const double q_xy = qp[1];
+                const double q_xz = qp[2];
+                const double q_yy = qp[3];
+                const double q_yz = qp[4];
+                const double q_zz = qp[5];
+
+                const bool qok = !(isnan(q_xx) || isnan(q_xy) || isnan(q_xz)
+                                || isnan(q_yy) || isnan(q_yz) || isnan(q_zz));
+                if (qok)
+                {
+                    const double dr5inv = 1.0 / (rSq * rSq * r);
+
+                    const double qdx = q_xx*dx + q_xy*dy + q_xz*dz;
+                    const double qdy = q_xy*dx + q_yy*dy + q_yz*dz;
+                    const double qdz = q_xz*dx + q_yz*dy + q_zz*dz;
+
+                    const double drQdr = qdx*dx + qdy*dy + qdz*dz;
+
+                    const double phiQuad = 2.5 * (dr5inv * drQdr) / rSq;
+
+                    ax += phiQuad * dx;
+                    ay += phiQuad * dy;
+                    az += phiQuad * dz;
+
+                    ax -= dr5inv * qdx;
+                    ay -= dr5inv * qdy;
+                    az -= dr5inv * qdz;
+                }
+            }
+
+        }
+    }
+}
 
 extern "C" __global__
 void nbCUDAForceTreeKernel(
@@ -4060,7 +4259,9 @@ void nbCUDAForceTreeKernel(
     double timestep,
     int    useQuad,
     int    updateVel,
-    double branch)
+    double branch,
+    int* __restrict__ d_ilist,                  /* interaction lists, ilistCap per thread */
+    int    ilistCap)
 {
     /* Block layout: NBODY_CUDA_BLOCK / NBODY_GPU_WARPSIZE warps,
      * each running an independent tree walk. Per-warp scratch is
@@ -4070,7 +4271,6 @@ void nbCUDAForceTreeKernel(
 
     /* Single per-block scalars set by thread 0. */
     __shared__ unsigned int maxDepth;
-    __shared__ double rootCritRadius;
     __shared__ double s_eps2[NBODY_CUDA_EPS2_MAX_TYPES * NBODY_CUDA_EPS2_MAX_TYPES];
 
     /* (formerly per-warp child broadcast slots — now broadcast via
@@ -4080,7 +4280,6 @@ void nbCUDAForceTreeKernel(
     /* Per-warp DFS stacks (MAXDEPTH entries each). */
     __shared__ volatile int    pos [kStackSlots];
     __shared__ volatile int    node[kStackSlots];
-    __shared__ volatile double dq  [kStackSlots];
 
     /* Note: there used to be __shared__ quad{XX,XY,XZ,YY,YZ,ZZ}[]
      * depth-stacks here (~9.7 KB), populated on every cell-open path
@@ -4097,10 +4296,6 @@ void nbCUDAForceTreeKernel(
     if (threadIdx.x == 0)
     {
         maxDepth = (unsigned int) d_treeStatus->maxDepth;
-
-        /* TREECODE branch: opening-criterion radius is per-cell, set
-         * up by the summarization pass; we just read the root's value. */
-        rootCritRadius = d_critRadii[nNode];
 
         /* Allow MAXDEPTH+1: buildTree can leave maxDepth one over due to
          * its increment-then-check loop. Bailing here would skip every
@@ -4126,6 +4321,20 @@ void nbCUDAForceTreeKernel(
     const unsigned int sbase = base * NBODY_GPU_WARPSIZE;
     const int          j     = (int) (base * NBODY_CUDA_MAXDEPTH);
     const bool         leader = (threadIdx.x == sbase);
+    const int          lane   = (int) (threadIdx.x - sbase);
+
+    /* Children of node `cacheNode` (warp-uniform; -1 = none): lane c < 8
+     * holds child slot c and that child's packed pos/critRadius. The
+     * tree is read-only during this kernel, so the cache stays valid
+     * across bodies too. */
+    /* This lane's interaction list: entry e at myList[e * WARPSIZE]
+     * (lanes interleaved, so list traffic is coalesced). */
+    const size_t warpGlobal = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) / NBODY_GPU_WARPSIZE;
+    int* const myList = d_ilist + warpGlobal * (size_t) ilistCap * NBODY_GPU_WARPSIZE + lane;
+
+    int    cacheNode = -1;
+    int    cN = -1;
+    double cX = 0.0, cY = 0.0, cZ = 0.0, cCrit = 0.0;
 
     /* Persistent body stride: one pass per lane, then the lane jumps
      * forward by total launched threads. Inactive lanes still vote in
@@ -4180,6 +4389,7 @@ void nbCUDAForceTreeKernel(
          * subtree). When warp pops back so depth <= lane_skip_depth,
          * lane resets to active. */
         int lane_skip_depth = -1;
+        int cnt = 0;   /* entries in myList */
 
         /* Push root onto this warp's stack (lane 0 only). */
         int depth = j;
@@ -4187,7 +4397,6 @@ void nbCUDAForceTreeKernel(
         {
             node[j] = nNode;
             pos[j]  = 0;
-            dq[j]   = rootCritRadius;
         }
         /* Volta+ uses independent thread scheduling: lanes in a warp
          * may run out of step until an explicit sync. The OpenCL
@@ -4204,43 +4413,48 @@ void nbCUDAForceTreeKernel(
             /* Stack frame at `depth` still has more children to process. */
             while ((curPos = pos[depth]) < NBODY_CUDA_NSUB)
             {
-                int n = -1;
-                double nx_loc = 0.0, ny_loc = 0.0, nz_loc = 0.0, nm_loc = 0.0;
+                /* Child fetch, one frame at a time: when the walk enters
+                 * (or pops back to) a node, lanes 0..7 load all 8 child
+                 * slots and each child's packed pos/mass/critRadius in
+                 * parallel; every child visit is then a register shuffle
+                 * from lane curPos. The old code had the leader load one
+                 * child index and then, dependent on it, that child's
+                 * cell line, for every child in turn -- two serial
+                 * global-memory latencies per visit that the whole warp
+                 * waited on. Same values, same visiting order, so the
+                 * results are unchanged. frameNode is read from shared
+                 * memory by every lane, so cacheNode stays warp-uniform. */
+                const int frameNode = node[depth];
+                if (frameNode != cacheNode)
+                {
+                    if (lane < NBODY_CUDA_NSUB)
+                    {
+                        cN = d_child[NBODY_CUDA_NSUB * frameNode + lane];
+                        if (cN >= 0)
+                        {
+                            /* 16 doubles per index, one 128-byte line:
+                             * [0..2] pos, [3] mass, [4] critRadius,
+                             * [5..10] quad (mass/quad: nbFtEvalList). */
+                            const double* pm = d_cellPacked + (size_t)cN * 16;
+                            cX    = pm[0];
+                            cY    = pm[1];
+                            cZ    = pm[2];
+                            cCrit = pm[4];
+                        }
+                    }
+                    cacheNode = frameNode;
+                }
                 if (leader)
                 {
-                    /* Leader fetches the next child of node[depth] and
-                     * its mass/position; broadcast to lanes via
-                     * __shfl_sync below. */
-                    n = d_child[NBODY_CUDA_NSUB * node[depth] + curPos];
                     pos[depth] = curPos + 1;
-                    if (n >= 0)
-                    {
-                        /* Mega-packed cell data: 16 doubles per index,
-                         * one 128-byte cache line. Slots [0..3] are
-                         * pos+mass. Critically, the SAME cache line
-                         * also holds critRadii[4] and quad[5..10],
-                         * so the all-lane broadcast reads below
-                         * (childCrit and the accept-case quad) hit
-                         * the same line that this leader load
-                         * brought in. */
-                        const double* pm = d_cellPacked + (size_t)n * 16;
-                        nx_loc = pm[0];
-                        ny_loc = pm[1];
-                        nz_loc = pm[2];
-                        nm_loc = pm[3];
-                    }
                 }
-                /* Broadcast leader's values to all lanes via warp
-                 * shuffle. __shfl_sync is a register-to-register move
-                 * (single instruction) and provides warp-level
-                 * synchronization, replacing the previous shared-mem
-                 * + __syncwarp + shared-read triple. srcLane=0 means
-                 * the warp's lane-0 (the leader). */
-                n = __shfl_sync(NBODY_WARP_FULLMASK, n, 0);
-                nx_loc = __shfl_sync(NBODY_WARP_FULLMASK, nx_loc, 0);
-                ny_loc = __shfl_sync(NBODY_WARP_FULLMASK, ny_loc, 0);
-                nz_loc = __shfl_sync(NBODY_WARP_FULLMASK, nz_loc, 0);
-                nm_loc = __shfl_sync(NBODY_WARP_FULLMASK, nm_loc, 0);
+                /* Broadcast child curPos from its lane (the shuffle also
+                 * orders the leader's pos[] write for the other lanes). */
+                const int n = __shfl_sync(NBODY_WARP_FULLMASK, cN, curPos);
+                const double nx_loc = __shfl_sync(NBODY_WARP_FULLMASK, cX, curPos);
+                const double ny_loc = __shfl_sync(NBODY_WARP_FULLMASK, cY, curPos);
+                const double nz_loc = __shfl_sync(NBODY_WARP_FULLMASK, cZ, curPos);
+                const double childCrit = __shfl_sync(NBODY_WARP_FULLMASK, cCrit, curPos);
 
                 if (n >= 0)
                 {
@@ -4270,9 +4484,6 @@ void nbCUDAForceTreeKernel(
                      * the warp-uniform stack invariant. With full mask
                      * we suppress dead lanes' vote via `&& alive`. */
                     const bool isBody = (n < nbody);
-                    /* d_cellPacked[n*16 + 4] is critRadii. Same cache
-                     * line as the leader's pos+mass load above. */
-                    const double childCrit = d_cellPacked[(size_t)n * 16 + 4];
                     const bool laneActive = alive && (lane_skip_depth < 0);
                     const bool laneAccepts = laneActive && (isBody || (rSq >= childCrit));
                     const bool laneWantsOpen = laneActive && !isBody && !(rSq >= childCrit);
@@ -4281,75 +4492,13 @@ void nbCUDAForceTreeKernel(
 
                     if (accept)
                     {
-                        /* Single-particle (body or accepted cell)
-                         * Plummer-softened gravity contribution.
-                         * Separate ops (no fma) to bit-match CPU's
-                         *   acc0.x += mor3 * dr.x;
-                         * which compiles to mulsd+addsd under SSE2.
-                         *
-                         * v71: match CPU's TWO-divisions form exactly:
-                         *   drab = sqrt(drSq); phii = Mass/drab; mor3 = phii/drSq
-                         * Previous form `Mass / (rSq * r)` is 1 mul + 1 div,
-                         * which differs from CPU's 2 div by ~1 ULP per cell
-                         * visit. Compounds over thousands of cells per body
-                         * per step over 64673 steps. */
-                        /* v1.97 per-type softening, mirrors CPU nbGravity:
-                         * a cell uses ctx->eps2_min; a body uses
-                         * eps2_array[q_index * eps2_size + p_index] with
-                         * q = visited node, p = this body (tp). */
-                        const double eps2 = isBody
-                                          ? s_eps2[__ldg(&d_eps2idx[n]) * eps2Size + tp]
-                                          : eps2Min;
-                        rSq += eps2;
-                        const double r    = sqrt(rSq);
-                        const double phii = nm_loc / r;
-                        const double ai   = phii / rSq;
-
-                        ax += ai * dx;
-                        ay += ai * dy;
-                        az += ai * dz;
-
-                        if (useQuad && n >= nbody)
-                        {
-                            /* Quad components live at d_cellPacked
-                             * offset n*16 + 5..10 — same cache line
-                             * as the leader's pos+mass load above.
-                             * NaN-check stays as defense against
-                             * partial-init in any cell. */
-                            const double* qp = d_cellPacked + (size_t)n * 16 + 5;
-                            const double q_xx = qp[0];
-                            const double q_xy = qp[1];
-                            const double q_xz = qp[2];
-                            const double q_yy = qp[3];
-                            const double q_yz = qp[4];
-                            const double q_zz = qp[5];
-
-                            const bool qok = !(isnan(q_xx) || isnan(q_xy) || isnan(q_xz)
-                                            || isnan(q_yy) || isnan(q_yz) || isnan(q_zz));
-                            if (qok)
-                            {
-                                const double dr5inv = 1.0 / (rSq * rSq * r);
-
-                                const double qdx = q_xx*dx + q_xy*dy + q_xz*dz;
-                                const double qdy = q_xy*dx + q_yy*dy + q_yz*dz;
-                                const double qdz = q_xz*dx + q_yz*dy + q_zz*dz;
-
-                                const double drQdr = qdx*dx + qdy*dy + qdz*dz;
-
-                                const double phiQuad = 2.5 * (dr5inv * drQdr) / rSq;
-
-                                ax += phiQuad * dx;
-                                ay += phiQuad * dy;
-                                az += phiQuad * dz;
-
-                                ax -= dr5inv * qdx;
-                                ay -= dr5inv * qdy;
-                                az -= dr5inv * qdz;
-                            }
-                        }
+                        /* Record the interaction; it is evaluated in
+                         * nbFtEvalList (same arithmetic, same order). */
+                        myList[(size_t) cnt * NBODY_GPU_WARPSIZE] = n;
+                        ++cnt;
 
                         /* Self-interaction flag: dx,dy,dz are 0 so the
-                         * accumulator was unchanged, but we record that
+                         * accumulator is unchanged, but we record that
                          * it happened so the host can verify the body
                          * is still present in its own leaf cell. */
                         if (n == i)
@@ -4364,6 +4513,15 @@ void nbCUDAForceTreeKernel(
                         }
                     }
 
+                    /* A lane's list is full: evaluate every lane's list
+                     * now (warp-uniform: the vote is). */
+                    if (__any_sync(NBODY_WARP_FULLMASK, cnt >= ilistCap))
+                    {
+                        nbFtEvalList(myList, cnt, px, py, pz, tp, nbody, d_cellPacked, d_eps2idx,
+                                     s_eps2, eps2Size, eps2Min, useQuad, ax, ay, az);
+                        cnt = 0;
+                    }
+
                     /* Warp-uniform descent: push iff any active lane
                      * voted to open. Lanes that already accepted sit
                      * out via lane_skip_depth. */
@@ -4374,12 +4532,6 @@ void nbCUDAForceTreeKernel(
                         {
                             node[depth] = n;
                             pos[depth]  = 0;
-                            /* Read critRadii from d_cellPacked (slot 4)
-                             * rather than d_critRadii — same value, but
-                             * the line is already hot from the leader's
-                             * pos+mass load above. Saves one L2 line
-                             * touch per opened cell. */
-                            dq[depth]   = d_cellPacked[(size_t)n * 16 + 4];
                         }
                         __syncwarp();
                     }
@@ -4395,6 +4547,9 @@ void nbCUDAForceTreeKernel(
             --depth;  /* pop */
         }
         while (depth >= j);
+
+        nbFtEvalList(myList, cnt, px, py, pz, tp, nbody, d_cellPacked, d_eps2idx,
+                     s_eps2, eps2Size, eps2Min, useQuad, ax, ay, az);
 
         /* Writeback / leapfrog correction — only meaningful when this
          * lane actually has a body. Inactive lanes did the tree walk
@@ -4475,10 +4630,45 @@ extern "C" NBodyStatus_int nbCUDALaunchForceTree(struct NBodyCUDABuffers* buffer
     if (!buffers->d_eps2) return NBODY_CUDA_ERROR;
 
     const int block = NBODY_CUDA_BLOCK;
+    /* One body per thread (the kernel's grid-stride loop then runs once).
+     * The old 2*numSMs grid left the GPU at low occupancy and made the
+     * last pass over the bodies only partly full; per-body results don't
+     * depend on the grid. Never go below the old size for tiny runs. */
     int       grid  = 2 * (buffers->numSMs > 0 ? buffers->numSMs : 1);
+    {
+        const int perBody = (nbody + block - 1) / block;
+        if (perBody > grid) grid = perBody;
+    }
     if (grid < 1) grid = 1;
 
     const double branch = (double) (int) phase;  /* preserves wire encoding */
+
+    /* Per-thread interaction lists: the walk records up to ilistCap
+     * accepted nodes per lane before the warp evaluates them. Bigger
+     * means fuller lanes during evaluation (lists of different lengths
+     * average out) at ilistCap * 4 bytes per launched thread. */
+    static int ilistCap = 0;
+    if (ilistCap == 0)
+    {
+        const char* e = getenv("NBODY_FT_ILIST_CAP");
+        ilistCap = e ? atoi(e) : 512;
+        if (ilistCap < 8) ilistCap = 8;
+    }
+    {
+        const size_t need = (size_t) grid * block * (size_t) ilistCap;
+        if (buffers->ilistInts < need)
+        {
+            if (buffers->d_ilist) cudaFree(buffers->d_ilist);
+            buffers->d_ilist = NULL;
+            buffers->ilistInts = 0;
+            if (cudaMalloc((void**) &buffers->d_ilist, need * sizeof(int)) != cudaSuccess)
+            {
+                fprintf(stderr, NBODY_GPU_TAG " forceTree: interaction list alloc failed\n");
+                return NBODY_CUDA_ERROR;
+            }
+            buffers->ilistInts = need;
+        }
+    }
 
     NB_LAUNCH(nbCUDAForceTreeKernel, grid, block, buffers->d_posX,
                                            buffers->d_posY,
@@ -4504,7 +4694,8 @@ extern "C" NBodyStatus_int nbCUDALaunchForceTree(struct NBodyCUDABuffers* buffer
                                            timestep,
                                            useQuad,
                                            updateVel,
-                                           branch);
+                                           branch,
+                                           buffers->d_ilist, ilistCap);
 
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
