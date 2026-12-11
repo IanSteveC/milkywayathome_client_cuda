@@ -214,9 +214,107 @@ struct NBodyCUDATreeStatus
     int    doneCnt;       /* atomic counter used during summarization completion */
     int    maxDepth;      /* observed deepest tree depth */
     int    errorCode;     /* non-zero on assertion failure */
-    int    assertionLine; /* source line of failing assertion */
+    int    assertionLine; /* loop-guard code (6/7/8). Only the guards write it, so a
+                           * later errorCode cannot hide that a loop was cut short */
     int    _pad;          /* keep alignment stable across host & device */
 };
+
+/* One node of the depth-first ("flat") tree the force walk reads. A
+ * body takes one 64-byte slot; a cell takes two, the second holding its
+ * six quadrupole moments (as doubles), and is followed directly by its
+ * first child. `next` is the index of the first node after the node's
+ * subtree, so the walk needs no stack (descend = index + 2, skip = next). */
+struct NBFlatNode
+{
+    double x, y, z;       /* body position / cell centre of mass */
+    double mass;
+    double rc2;           /* cell opening radius squared; 0 for a body */
+    int    next;          /* first node after this node's subtree */
+    int    body;          /* body index, or -1 for a cell */
+    int    eps2idx;       /* body softening index (v1.97); -1 for a cell */
+    int    pad0;          /* cell: 1 if the quadrupole term applies (all six
+                           * moments non-NaN, quadrupole run); else 0 */
+    double pad1;
+};
+
+/* What the walk's accept/open test reads for a node (same index as
+ * NBFlatNode): the position as integers and the opening radius as two
+ * single-precision bounds, so that the test needs no double-precision
+ * arithmetic unless the node lies within a few integer units of its
+ * opening radius (FP64 is 8 to 25 times slower than FP32 on consumer
+ * GPUs). See nbFlatWalkBounds and nbCUDAForceFlatKernel. 32 bytes. */
+struct NBFlatWalk
+{
+    int   ix, iy, iz;     /* floor(position * NB_FW_SCALE(root cell edge)) */
+    float tLo;            /* integer-space r^2 <  tLo: certainly inside the opening radius */
+    float tHi;            /* integer-space r^2 >= tHi: certainly outside it (0 for a body) */
+    int   next;           /* as NBFlatNode */
+    int   body;           /* as NBFlatNode */
+    int   pad;
+};
+
+/* Integer units per length unit. Positions lie within half a root cell
+ * edge of the origin, so the integers stay inside (-2^30, 2^30) and the
+ * difference of two of them fits an int. */
+#define NB_FW_SCALE(edge)  (2145386496.0 / (edge))      /* 2^31 (1 - 2^-10) / edge */
+#define NB_FW_LIMIT        1073741824.0                 /* 2^30 */
+#define NB_FW_RC_MAX       1099511627776.0              /* 2^40 units */
+#define NB_FW_NEVER        3.0e38f                      /* above any integer-space r^2 (< 2^64) */
+
+/* Launch shapes of the flat-walk kernels (host and device code). */
+#ifndef NB_FF_BLOCK
+#define NB_FF_BLOCK     64     /* nbCUDAForceFlatKernel: threads = bodies per block */
+#endif
+#ifndef NB_FF_CAP
+#define NB_FF_CAP       16     /* nbCUDAForceFlatKernel: interaction-list entries per thread */
+#endif
+/* The list is the kernel's only shared memory and must stay at 4 KB per
+ * 64-thread block. A Radeon compute unit has 64 KB of it and 32 wave
+ * slots (wave32), so 2 KB per wave is the most that never makes shared
+ * memory the limit on blocks in flight; past it the block dispatcher
+ * stalls. Measured, same kernel, ms per step on RX 9060 XT / RX 6800 XT:
+ * 4096 bytes 12.7 / 3.32; 4608 bytes 14.2; 8192 bytes 15.1 / 3.50 (8192
+ * is only as fast as 4096 when the kernel also reserves 176 / 120 vector
+ * registers per wave, which AMD's OpenCL compiler does and hipcc does
+ * not).
+ *
+ * NVIDIA has no such limit, but the same shape is also the best one
+ * measured there. A100, ms per step in this kernel (40k bodies), block x
+ * list: 64x16 1.363; 64x8 1.382; 64x32 1.417; 64x64 1.604; 32x16 1.318;
+ * 128x16 1.437; 256x16 1.524; 32x32 1.553. 32x16 does not carry over to
+ * a shared card (8 tasks under MPS: 1029 tasks/h against 1044), so the
+ * values stay as they are. The kernel is bound by its FP64 arithmetic
+ * there (time is inversely proportional to the SMs it may use; 73% of it
+ * is the evaluation loop, whose warps are 92% full, 77% in the
+ * quadrupole part), not by memory: reading the tree through the L1
+ * cache (__ldg) changes nothing. Nor does computing the reciprocal of
+ * rSq once for its two divisions (nvcc expands each a / b into a
+ * reciprocal by Newton steps and an FMA correction): 1.363 both ways.
+ * -DNB_FF_BLOCK / -DNB_FF_CAP (and -DNB_FF_ALLOW_BIG_LIST for lists over
+ * 4 KB) are for such measurements only. */
+#if !defined(NB_FF_ALLOW_BIG_LIST) && NB_FF_BLOCK * NB_FF_CAP * 4 > 4096
+#  error "nbCUDAForceFlatKernel: keep the interaction list within 4 KB per block"
+#endif
+#define NB_SCAN_THREADS 256    /* nbCUDAFlatScanKernel: threads = bodies per block; a multiple of 32 */
+
+/* Loop guards. A kernel that never returns does more harm on a shared
+ * card than a failed task: on AMD the other tasks' kernels wait behind
+ * it, and so does the desktop if the card drives one. Every kernel loop
+ * whose exit depends on device data is therefore bounded, and reports
+ * through errorCode (the host fails the run on these codes):
+ *   6  flat force walk: a node's `next` index does not move forward
+ *   7  summarization: a child cell never became ready
+ *   8  quadrupole moments: a child cell never became ready
+ * NB_SPIN_LIMIT is the number of consecutive unsuccessful polls of one
+ * child. A legitimate wait is short: the grid is sized so that a child
+ * is always in the same block or in an earlier one (nbCUDASpinGrid),
+ * never in a block that is still waiting for room on the card. The
+ * guards are the backstop for whatever else may stop a block. */
+#define NB_SPIN_LIMIT       (1 << 28)
+#define NB_SLOW_STEP_SECONDS 5.0   /* host: a step that waits longer checks the guards */
+#define NB_ERR_WALK_ORDER   6
+#define NB_ERR_SUMM_STALLED 7
+#define NB_ERR_QUAD_STALLED 8
 
 /* 128-bit Morton key, used by NBODY_BUILDTREE_MORTON path. Defined
  * here (rather than next to the kernels that use it) because
@@ -245,6 +343,10 @@ struct Morton128Less
  * tuple as a packed key with hi as MSDs, lo as LSDs. rocPRIM (used
  * via the cub:: shim in the HIP build) follows the same convention
  * but expects its own tuple type. */
+/* Morton build bookkeeping sizes (see nbCUDAMortonLevelsKernel). */
+#define NB_LVL_N         (NBODY_CUDA_MAXDEPTH + 3)   /* entries per half of d_lvlState */
+#define NB_MORTON_GRAPHS 48                          /* captured (levels, launches) graphs kept */
+
 #if !defined(NBODY_CUDA_DRIVER_API)  /* CUB/rocPRIM only */
 struct Morton128Decomposer
 {
@@ -364,22 +466,33 @@ struct NBodyCUDABuffers
     int*    d_ilist;
     size_t  ilistInts;
 
+    /* ----- Flat (depth-first) tree for the per-body force walk -----
+     * The Morton build records, for every cell, the range of sorted
+     * bodies it covers and its position in the chain of cells that
+     * start at the same body; a prefix sum over the sorted bodies then
+     * gives every node's depth-first index in closed form (see
+     * nbCUDAFlatPackKernel). */
+    int*    d_flatLo;                 /* per cell: first sorted body, size nNode+1 */
+    int*    d_flatHi;                 /* per cell: one past last sorted body */
+    int*    d_flatP;                  /* per cell: # ancestors starting at the same body */
+    int*    d_flatS;                  /* per sorted body: # cells starting there, size nbody */
+    int*    d_flatPresent;            /* per sorted body: 1 if it is in the tree */
+    int*    d_flatT;                  /* exclusive prefix sum of 2*S+present, size nbody+1;
+                                       * then [nbody+1] = 1 if the integer walk test is off */
+    struct NBFlatNode* d_flatNodes;   /* depth-first node array: one slot per body, two per
+                                       * cell (node, then its quadrupole moments) */
+    struct NBFlatWalk* d_flatWalk;    /* walk test data, same indexing as d_flatNodes */
+    int     flatValid;                /* 1 when d_flatNodes holds this step's tree */
+
     /* Per-level work queues, double-buffered. Max cells per level is
      * bounded by nbody (a level can't have more cells than bodies) and
      * by nNode - nbody (total cell budget). Size at nbody for safety. */
     int*    d_lvlInCells;
     int*    d_lvlInStart;
     int*    d_lvlInEnd;
-    int*    d_lvlInDepth;
     int*    d_lvlOutCells;
     int*    d_lvlOutStart;
     int*    d_lvlOutEnd;
-    int*    d_lvlOutDepth;
-
-    /* Fused-Morton path: device-side level counters (in_count, out_count).
-     * No host sync needed between levels — the swap kernel handles it. */
-    int*    d_lvlInCount;             /* 1 int */
-    int*    d_lvlOutCount;            /* 1 int */
 
     /* CUB DeviceRadixSort scratch (opt #23). ComputeMorton writes to
      * the *Scratch arrays; CUB sorts those into d_morton/d_sortedIdx
@@ -398,9 +511,25 @@ struct NBodyCUDABuffers
      * each cudaGraphLaunch so the rest of the per-step pipeline
      * (still on the default stream) sees the new tree. */
     cudaStream_t   mortonStream;
-    cudaGraph_t    mortonGraph;
-    cudaGraphExec_t mortonGraphExec;
-    int            mortonGraphCaptured; /* 0 until first capture done */
+    /* One captured graph per (levels, launches) pair in use, captured
+     * the first time the pair is needed. The build sorts only the key
+     * bits and issues only the launches the tree needs: see
+     * nbCUDABuildTreeMorton. */
+    struct NBMortonGraph
+    {
+        int levels, launches;           /* what the graph was captured for */
+        cudaGraph_t     graph;
+        cudaGraphExec_t exec;
+    }              mortonGraphs[NB_MORTON_GRAPHS];
+    int            mortonGraphCount;
+    int            mortonGraphNext;     /* slot to reuse when the table is full */
+    int            mortonLevels;        /* key levels to sort / split in the next build */
+    int            mortonLaunches;      /* level-kernel launches in the next build */
+    int            mortonCleared;       /* this step's build reset the cell fields
+                                         * (mass/start/quad "not ready" markers) */
+    int*           d_lvlState;          /* 2 * NB_LVL_N ints: cells queued per level,
+                                         * then the level each launch starts at */
+    int*           h_lvlState;          /* pinned host copy, written by the graph */
 
     /* opt #8 elaborate — pinned host buffer + async D2H stream for
      * bestLikelihood eval. The bestLike window evaluates the per-step
@@ -424,6 +553,12 @@ struct NBodyCUDABuffers
 
 /* ----- Phase 5c: device introspection helper for the host wrapper ----- */
 
+/* Developer profiling hook (NBODY_GPU_PROFILE): wait for the device. */
+extern "C" void nbCUDAProfileSync(void)
+{
+    cudaDeviceSynchronize();
+}
+
 extern "C" int nbCUDABuffersGetNbody(const struct NBodyCUDABuffers* buffers)
 {
     return buffers ? buffers->nbody : 0;
@@ -446,15 +581,17 @@ extern "C" int nbCUDABuffersGetMaxDepth(const struct NBodyCUDABuffers* buffers)
  * never cleared between steps, so a single end-of-run read reports
  * any error from any step: 1 = MAXDEPTH overflow (bodies DROPPED),
  * 3 = Morton octant resolution exceeded (rank-partition fallback),
- * 4 = tree incest. Returns -1 on cudaMemcpy error. */
+ * 4 = tree incest. A loop-guard code (6/7/8, see NB_SPIN_LIMIT) takes
+ * precedence over whatever was written to errorCode after it. Returns
+ * -1 on cudaMemcpy error. */
 extern "C" int nbCUDABuffersGetErrorCode(const struct NBodyCUDABuffers* buffers)
 {
     if (!buffers || !buffers->d_treeStatus) return -1;
-    int errorCode = -1;
-    cudaError_t e = cudaMemcpy(&errorCode, &buffers->d_treeStatus->errorCode,
-                               sizeof(int), cudaMemcpyDeviceToHost);
+    int code[2] = { -1, 0 };   /* errorCode, assertionLine: adjacent fields */
+    cudaError_t e = cudaMemcpy(code, &buffers->d_treeStatus->errorCode,
+                               2 * sizeof(int), cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) return -1;
-    return errorCode;
+    return code[1] != 0 ? code[1] : code[0];
 }
 
 extern "C" int nbCUDABuffersGetNNode(const struct NBodyCUDABuffers* buffers)
@@ -468,6 +605,18 @@ extern "C" int nbCUDABuffersGetNNode(const struct NBodyCUDABuffers* buffers)
  * inherits it. An explicit --device overrides. */
 extern "C" void nbCUDASelectDevice(int dev)
 {
+#if defined(__HIP__) && !defined(_WIN32)
+    /* The HIP runtime spreads streams over up to 4 hardware queues per
+     * process (GPU_MAX_HW_QUEUES). This app never runs two streams at
+     * once, so one is enough, and the AMD scheduler shares a GPU between
+     * tasks per queue: with 4 queues per task the RX 6800 XT's run list
+     * is oversubscribed at 4 tasks, and 4 to 6 tasks finish about 6%
+     * fewer results per hour than with one queue each. The runtime reads
+     * this at its first call, which is the cudaSetDevice below; a value
+     * already in the environment is left alone. (Driver-API builds:
+     * nbHipLoadRuntime.) */
+    setenv("GPU_MAX_HW_QUEUES", "1", 0);
+#endif
     nbCUDASetTargetDevice(dev);
 #ifdef NBODY_CUDA_DRIVER_API
     /* Driver-API build: create the primary context on `dev` now.
@@ -712,6 +861,36 @@ extern "C" int nbCUDABuffersComputeNNode(int nbody, int numSMs)
     return nNode;
 }
 
+
+/* Developer diagnostic (NBODY_GPU_POISON=byte[:n]): fill each new device
+ * allocation (or only the n-th) with a byte pattern, to expose kernels
+ * that read memory nothing has written yet. Fresh device memory is not
+ * guaranteed to be zero: with several tasks on one card it can hold
+ * another process's old data. Not a user switch. */
+static void nbCUDAPoison(void* p, size_t bytes)
+{
+    static int mode = -1, byte = 0, only = -1, count = 0;
+    if (mode < 0)
+    {
+        const char* e = getenv("NBODY_GPU_POISON");
+        mode = 0;
+        if (e && e[0])
+        {
+            const char* c = strchr(e, ':');
+            mode = 1;
+            byte = (int) strtol(e, NULL, 0) & 0xFF;
+            if (c) only = (int) strtol(c + 1, NULL, 0);
+        }
+    }
+    if (!mode || !p) return;
+    if (only < 0 || only == count)
+    {
+        cudaMemset(p, byte, bytes);
+        if (only >= 0) fprintf(stderr, NBODY_GPU_TAG " poison: allocation %d (%zu bytes) = 0x%02X\n", count, bytes, byte);
+    }
+    ++count;
+}
+
 extern "C" NBodyStatus_int nbCUDABuffersAlloc(struct NBodyCUDABuffers** outBuffers,
                                               int nbody,
                                               int nNode)
@@ -754,6 +933,7 @@ extern "C" NBodyStatus_int nbCUDABuffersAlloc(struct NBodyCUDABuffers** outBuffe
     {
         err = cudaMalloc((void**) specs[allocated].ptr, specs[allocated].bytes);
         if (err != cudaSuccess) break;
+        nbCUDAPoison(*specs[allocated].ptr, specs[allocated].bytes);
     }
     if (err != cudaSuccess)
     {
@@ -810,6 +990,7 @@ static int nbCUDAMallocRecorded(void** ptr, size_t bytes,
     }
     allocList[*nAlloc] = *ptr;
     (*nAlloc)++;
+    nbCUDAPoison(*ptr, bytes);
     return 0;
 }
 
@@ -898,13 +1079,27 @@ extern "C" NBodyStatus_int nbCUDATreeBuffersAlloc(struct NBodyCUDABuffers* buffe
         if (nbCUDAMallocRecorded((void**) &buffers->d_lvlInCells,       lvlI,     allocList, &nAlloc, 48)) goto fail;
         if (nbCUDAMallocRecorded((void**) &buffers->d_lvlInStart,       lvlI,     allocList, &nAlloc, 48)) goto fail;
         if (nbCUDAMallocRecorded((void**) &buffers->d_lvlInEnd,         lvlI,     allocList, &nAlloc, 48)) goto fail;
-        if (nbCUDAMallocRecorded((void**) &buffers->d_lvlInDepth,       lvlI,     allocList, &nAlloc, 48)) goto fail;
         if (nbCUDAMallocRecorded((void**) &buffers->d_lvlOutCells,      lvlI,     allocList, &nAlloc, 48)) goto fail;
         if (nbCUDAMallocRecorded((void**) &buffers->d_lvlOutStart,      lvlI,     allocList, &nAlloc, 48)) goto fail;
         if (nbCUDAMallocRecorded((void**) &buffers->d_lvlOutEnd,        lvlI,     allocList, &nAlloc, 48)) goto fail;
-        if (nbCUDAMallocRecorded((void**) &buffers->d_lvlOutDepth,      lvlI,     allocList, &nAlloc, 48)) goto fail;
-        if (nbCUDAMallocRecorded((void**) &buffers->d_lvlInCount,       sizeof(int), allocList, &nAlloc, 48)) goto fail;
-        if (nbCUDAMallocRecorded((void**) &buffers->d_lvlOutCount,      sizeof(int), allocList, &nAlloc, 48)) goto fail;
+        if (nbCUDAMallocRecorded((void**) &buffers->d_lvlState, 2 * NB_LVL_N * sizeof(int), allocList, &nAlloc, 48)) goto fail;
+        if (cudaMallocHost((void**) &buffers->h_lvlState, 2 * NB_LVL_N * sizeof(int)) != cudaSuccess)
+        {
+            buffers->h_lvlState = NULL;
+            goto fail;
+        }
+        {
+            const size_t cellI = (size_t) (nNode + 1) * sizeof(int);
+            if (nbCUDAMallocRecorded((void**) &buffers->d_flatLo,      cellI, allocList, &nAlloc, 48)) goto fail;
+            if (nbCUDAMallocRecorded((void**) &buffers->d_flatHi,      cellI, allocList, &nAlloc, 48)) goto fail;
+            if (nbCUDAMallocRecorded((void**) &buffers->d_flatP,       cellI, allocList, &nAlloc, 48)) goto fail;
+            if (nbCUDAMallocRecorded((void**) &buffers->d_flatS,       lvlI,  allocList, &nAlloc, 48)) goto fail;
+            if (nbCUDAMallocRecorded((void**) &buffers->d_flatPresent, lvlI,  allocList, &nAlloc, 48)) goto fail;
+            if (nbCUDAMallocRecorded((void**) &buffers->d_flatT,       lvlI + 2 * sizeof(int), allocList, &nAlloc, 48)) goto fail;
+            if (nbCUDAMallocRecorded((void**) &buffers->d_flatWalk,    (size_t) (nNode + 1) * 2 * sizeof(struct NBFlatWalk), allocList, &nAlloc, 48)) goto fail;
+            /* two slots for every node covers any mix of bodies and cells */
+            if (nbCUDAMallocRecorded((void**) &buffers->d_flatNodes,   (size_t) (nNode + 1) * 2 * sizeof(struct NBFlatNode), allocList, &nAlloc, 48)) goto fail;
+        }
 
         /* CUB DeviceRadixSort temp-storage size depends on N and the
          * key type. Query once (passing nullptr for d_temp_storage)
@@ -981,17 +1176,25 @@ fail:
     buffers->d_treeStatus = NULL;
     buffers->d_morton = NULL;
     buffers->d_sortedIdx = NULL;
-    buffers->d_lvlInCells = buffers->d_lvlInStart = buffers->d_lvlInEnd = buffers->d_lvlInDepth = NULL;
-    buffers->d_lvlOutCells = buffers->d_lvlOutStart = buffers->d_lvlOutEnd = buffers->d_lvlOutDepth = NULL;
-    buffers->d_lvlInCount = buffers->d_lvlOutCount = NULL;
+    buffers->d_lvlInCells = buffers->d_lvlInStart = buffers->d_lvlInEnd = NULL;
+    buffers->d_lvlOutCells = buffers->d_lvlOutStart = buffers->d_lvlOutEnd = NULL;
+    buffers->d_flatLo = buffers->d_flatHi = buffers->d_flatP = NULL;
+    buffers->d_flatS = buffers->d_flatPresent = buffers->d_flatT = NULL;
+    buffers->d_flatNodes = NULL;
+    buffers->d_flatWalk = NULL;
+    buffers->flatValid = 0;
     buffers->d_mortonScratch = NULL;
     buffers->d_sortedIdxScratch = NULL;
     buffers->d_sortTempStorage = NULL;
     buffers->sortTempBytes = 0;
     buffers->mortonStream = NULL;
-    buffers->mortonGraph = NULL;
-    buffers->mortonGraphExec = NULL;
-    buffers->mortonGraphCaptured = 0;
+    buffers->mortonGraphCount = 0;
+    buffers->mortonGraphNext = 0;
+    buffers->mortonLevels = NBODY_CUDA_MAXDEPTH + 1;
+    buffers->mortonLaunches = NBODY_CUDA_MAXDEPTH + 1;
+    buffers->mortonCleared = 0;
+    buffers->d_lvlState = NULL;
+    buffers->h_lvlState = NULL;
     buffers->h_pinnedBodies = NULL;
     buffers->bestLikeStream = NULL;
     buffers->bestLikeEvent = NULL;
@@ -1043,18 +1246,28 @@ extern "C" void nbCUDABuffersFree(struct NBodyCUDABuffers* buffers)
     if (buffers->d_lvlInCells)         cudaFree(buffers->d_lvlInCells);
     if (buffers->d_lvlInStart)         cudaFree(buffers->d_lvlInStart);
     if (buffers->d_lvlInEnd)           cudaFree(buffers->d_lvlInEnd);
-    if (buffers->d_lvlInDepth)         cudaFree(buffers->d_lvlInDepth);
     if (buffers->d_lvlOutCells)        cudaFree(buffers->d_lvlOutCells);
     if (buffers->d_lvlOutStart)        cudaFree(buffers->d_lvlOutStart);
     if (buffers->d_lvlOutEnd)          cudaFree(buffers->d_lvlOutEnd);
-    if (buffers->d_lvlOutDepth)        cudaFree(buffers->d_lvlOutDepth);
-    if (buffers->d_lvlInCount)         cudaFree(buffers->d_lvlInCount);
-    if (buffers->d_lvlOutCount)        cudaFree(buffers->d_lvlOutCount);
+    if (buffers->d_flatLo)             cudaFree(buffers->d_flatLo);
+    if (buffers->d_flatHi)             cudaFree(buffers->d_flatHi);
+    if (buffers->d_flatP)              cudaFree(buffers->d_flatP);
+    if (buffers->d_flatS)              cudaFree(buffers->d_flatS);
+    if (buffers->d_flatPresent)        cudaFree(buffers->d_flatPresent);
+    if (buffers->d_flatT)              cudaFree(buffers->d_flatT);
+    if (buffers->d_flatNodes)          cudaFree(buffers->d_flatNodes);
+    if (buffers->d_flatWalk)           cudaFree(buffers->d_flatWalk);
     if (buffers->d_mortonScratch)      cudaFree(buffers->d_mortonScratch);
     if (buffers->d_sortedIdxScratch)   cudaFree(buffers->d_sortedIdxScratch);
     if (buffers->d_sortTempStorage)    cudaFree(buffers->d_sortTempStorage);
-    if (buffers->mortonGraphExec)      cudaGraphExecDestroy(buffers->mortonGraphExec);
-    if (buffers->mortonGraph)          cudaGraphDestroy(buffers->mortonGraph);
+    for (int g = 0; g < buffers->mortonGraphCount; ++g)
+    {
+        if (buffers->mortonGraphs[g].exec)  cudaGraphExecDestroy(buffers->mortonGraphs[g].exec);
+        if (buffers->mortonGraphs[g].graph) cudaGraphDestroy(buffers->mortonGraphs[g].graph);
+    }
+    buffers->mortonGraphCount = 0;
+    if (buffers->d_lvlState)           cudaFree(buffers->d_lvlState);
+    if (buffers->h_lvlState)           cudaFreeHost(buffers->h_lvlState);
     if (buffers->mortonStream)         cudaStreamDestroy(buffers->mortonStream);
     if (buffers->h_pinnedBodies)       cudaFreeHost(buffers->h_pinnedBodies);
     if (buffers->bestLikeStream)       cudaStreamDestroy(buffers->bestLikeStream);
@@ -1713,10 +1926,27 @@ extern "C" __global__ void nbCUDABuildTreeClearKernel(int* __restrict__ d_child,
 }
 #endif /* !NBODY_CUDA_DRIVER_API (device code) */
 
+/* Deterministic Morton tree builder (default) or the legacy atomicCAS
+ * builder (NBODY_BUILDTREE_MORTON=0, debugging only). */
+static int nbCUDAUseMortonBuild(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        const char* env = getenv("NBODY_BUILDTREE_MORTON");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
 extern "C" NBodyStatus_int nbCUDALaunchBuildTreeClear(struct NBodyCUDABuffers* buffers,
                                                       int nNode)
 {
     if (!buffers || !buffers->d_child) return NBODY_CUDA_ERROR;
+    /* The Morton builder writes all eight child slots of every cell it
+     * creates, and nothing reads the slots of other cells; only the
+     * legacy builder (CAS insertion into empty slots) needs the clear. */
+    if (nbCUDAUseMortonBuild()) return NBODY_CUDA_SUCCESS;
     const int block = NBODY_CUDA_BLOCK;
     const int grid  = buffers->numSMs > 0 ? buffers->numSMs : 1;
     NB_LAUNCH(nbCUDABuildTreeClearKernel, grid, block, buffers->d_child,
@@ -2068,6 +2298,15 @@ extern "C" int nbCUDAPhase1Eval(const double* xs, const double* es, int n,
     if (broken || n < 0) return -1;
     if (n == 0) return 0;   /* probe: offload available */
     static double* h_in = NULL; static double* h_out = NULL;
+#if !defined(__HIP__)
+    /* Device-side addresses of h_in / h_out (zero-copy), NULL if the
+     * pinned buffers are not mapped into the device address space. */
+    static double* z_in = NULL; static double* z_out = NULL;
+    /* Which way the calls go: -1 still measuring, 0 copies, 1 zero-copy. */
+    static int zeroCopy = -1;
+    static long   zcCalls = 0;
+    static double zcTime[2] = { 0.0, 0.0 };
+#endif
     if (n > cap) {
         if (d_x) cudaFree(d_x);
         if (d_o) cudaFree(d_o);
@@ -2075,46 +2314,134 @@ extern "C" int nbCUDAPhase1Eval(const double* xs, const double* es, int n,
         if (h_out) cudaFreeHost(h_out);
         cap = n * 2 + 256;
         /* h_in / d_x hold xs[0..n) followed by es[0..n) */
+#if defined(__HIP__)
         if (cudaMalloc((void**)&d_x, (size_t)cap*16) != cudaSuccess ||
             cudaMalloc((void**)&d_o, (size_t)cap*8) != cudaSuccess ||
             cudaMallocHost((void**)&h_in,  (size_t)cap*16) != cudaSuccess ||
             cudaMallocHost((void**)&h_out, (size_t)cap*8) != cudaSuccess) { broken = 1; return -1; }
+#else
+        if (cudaMalloc((void**)&d_x, (size_t)cap*16) != cudaSuccess ||
+            cudaMalloc((void**)&d_o, (size_t)cap*8) != cudaSuccess ||
+            cudaHostAlloc((void**)&h_in,  (size_t)cap*16, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostAlloc((void**)&h_out, (size_t)cap*8,  cudaHostAllocMapped) != cudaSuccess) { broken = 1; return -1; }
+        z_in = NULL; z_out = NULL;
+        if (cudaHostGetDevicePointer((void**)&z_in,  h_in,  0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**)&z_out, h_out, 0) != cudaSuccess || !z_in || !z_out)
+        {
+            cudaGetLastError();
+            z_in = NULL; z_out = NULL;
+            zeroCopy = 0;
+        }
+#endif
     }
     /* Pinned staging and ONE stream sync per call, the same shape as the
      * driver-API path below. A call is latency-bound (about 8k nodes;
      * ~50k calls for a 40k-body dwarf), so round trips are what it costs.
-     *  CUDA: async copies in and out. Three synchronous cudaMemcpy round
-     *        trips from pageable memory cost 140 us per call on a V100,
-     *        this costs 116 us.
      *  HIP:  hipHostMalloc memory is mapped into the device address
      *        space, so the kernel reads its inputs and writes its results
      *        straight through the pinned buffers (zero-copy). Radeon VII,
      *        Linux: 0.23 ms per call with synchronous copies, 0.22 ms
-     *        with async copies, 0.14 ms zero-copy. */
+     *        with async copies, 0.14 ms zero-copy.
+     *  CUDA: the same zero-copy through mapped pinned memory, or async
+     *        copies in and out; which is faster depends on the system
+     *        (A100, Linux: 57 us per call zero-copy, 77 us with copies,
+     *        of which 17 us is the copy in and 9 us the copy out), so
+     *        the first calls time both and the rest use the faster one.
+     *        The values the kernel reads and writes are the same either
+     *        way. */
+#if !defined(__HIP__)
+    /* Calls 0-15 warm up (copies), then 64 calls each way are timed. */
+    enum { NB_P1_ZC_WARM = 16, NB_P1_ZC_SAMPLE = 64 };
+    int zcNow = (zeroCopy >= 0) ? zeroCopy
+              : (zcCalls >= NB_P1_ZC_WARM + NB_P1_ZC_SAMPLE) ? 1 : 0;
+    struct timespec zc0, zc1;
+    if (zeroCopy < 0) clock_gettime(CLOCK_MONOTONIC, &zc0);
+#endif
+    /* Developer timing of one call's parts (NBODY_P1_PROF=1: totals every
+     * 10000 calls; =2 also waits after the copy in and after the kernel,
+     * which separates their run times but adds two waits). */
+    static int p1Prof = -1;
+    static double p1T[6]; static long p1Calls = 0; static double p1Nodes = 0.0;
+    if (p1Prof < 0) { const char* e = getenv("NBODY_P1_PROF"); p1Prof = e ? atoi(e) : 0; }
+    struct timespec p1ts[6];
+#define NB_P1_MARK(i) do { if (p1Prof) clock_gettime(CLOCK_MONOTONIC, &p1ts[i]); } while (0)
+    NB_P1_MARK(0);
     memcpy(h_in, xs, (size_t)n*8);
     memcpy(h_in + n, es, (size_t)n*8);
     nbp1::Dwarf a, b;
     memcpy(&a, c1, sizeof(a)); memcpy(&b, c2, sizeof(b));
+    NB_P1_MARK(1);
     {
 #if defined(__HIP__)
         double* k_x = h_in; double* k_o = h_out;
         cudaError_t le = cudaSuccess;
 #else
-        double* k_x = d_x; double* k_o = d_o;
-        cudaError_t le = cudaMemcpyAsync(d_x, h_in, (size_t)n*16, cudaMemcpyHostToDevice, 0);
+        double* k_x = zcNow ? z_in  : d_x;
+        double* k_o = zcNow ? z_out : d_o;
+        cudaError_t le = zcNow ? cudaSuccess
+                               : cudaMemcpyAsync(d_x, h_in, (size_t)n*16, cudaMemcpyHostToDevice, 0);
 #endif
+        if (p1Prof >= 2) cudaStreamSynchronize(0);
+        NB_P1_MARK(2);
         if (le == cudaSuccess)
         {
             nbCUDAPhase1FunDedupKernel<<<(n + NB_P1_NODES_PER_BLOCK - 1) / NB_P1_NODES_PER_BLOCK,
                                          NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK>>>(k_x, k_x + n, n, a, b, isDark, k_o);
             le = cudaGetLastError();
         }
+        if (p1Prof >= 2) cudaStreamSynchronize(0);
+        NB_P1_MARK(3);
 #if !defined(__HIP__)
-        if (le == cudaSuccess)
+        if (le == cudaSuccess && !zcNow)
             le = cudaMemcpyAsync(h_out, d_o, (size_t)n*8, cudaMemcpyDeviceToHost, 0);
 #endif
+        NB_P1_MARK(4);
         if (le == cudaSuccess)
             le = cudaStreamSynchronize(0);
+        NB_P1_MARK(5);
+        if (p1Prof)
+        {
+            for (int i = 0; i < 5; ++i)
+                p1T[i] += (double) (p1ts[i+1].tv_sec - p1ts[i].tv_sec) + 1.0e-9 * (double) (p1ts[i+1].tv_nsec - p1ts[i].tv_nsec);
+            p1Nodes += n;
+            if (++p1Calls % 10000 == 0)
+                fprintf(stderr, "[p1-prof] %ld calls, %.0f nodes per call; us per call: host copy %.1f  copy in %.1f  kernel %.1f  copy out (issue) %.1f  wait %.1f  = %.1f\n",
+                        p1Calls, p1Nodes / p1Calls, 1e6*p1T[0]/p1Calls, 1e6*p1T[1]/p1Calls, 1e6*p1T[2]/p1Calls,
+                        1e6*p1T[3]/p1Calls, 1e6*p1T[4]/p1Calls, 1e6*(p1T[0]+p1T[1]+p1T[2]+p1T[3]+p1T[4])/p1Calls);
+        }
+#undef NB_P1_MARK
+#if !defined(__HIP__)
+        if (le != cudaSuccess && zcNow)
+        {
+            /* Zero-copy did not work here: this call and the rest go
+             * through the copies. */
+            cudaGetLastError();
+            zeroCopy = 0; zcNow = 0;
+            le = cudaMemcpyAsync(d_x, h_in, (size_t)n*16, cudaMemcpyHostToDevice, 0);
+            if (le == cudaSuccess)
+            {
+                nbCUDAPhase1FunDedupKernel<<<(n + NB_P1_NODES_PER_BLOCK - 1) / NB_P1_NODES_PER_BLOCK,
+                                             NB_P1_SLOTS * NB_P1_NODES_PER_BLOCK>>>(d_x, d_x + n, n, a, b, isDark, d_o);
+                le = cudaGetLastError();
+            }
+            if (le == cudaSuccess) le = cudaMemcpyAsync(h_out, d_o, (size_t)n*8, cudaMemcpyDeviceToHost, 0);
+            if (le == cudaSuccess) le = cudaStreamSynchronize(0);
+        }
+        else if (le == cudaSuccess && zeroCopy < 0)
+        {
+            clock_gettime(CLOCK_MONOTONIC, &zc1);
+            if (zcCalls >= NB_P1_ZC_WARM)
+                zcTime[zcNow] += (double) (zc1.tv_sec - zc0.tv_sec) + 1.0e-9 * (double) (zc1.tv_nsec - zc0.tv_nsec);
+            if (++zcCalls == NB_P1_ZC_WARM + 2 * NB_P1_ZC_SAMPLE)
+            {
+                zeroCopy = (zcTime[1] < zcTime[0]) ? 1 : 0;
+                if (p1Prof)
+                    fprintf(stderr, "[p1-prof] us per call: copies %.1f, zero-copy %.1f -> %s\n",
+                            1e6 * zcTime[0] / NB_P1_ZC_SAMPLE, 1e6 * zcTime[1] / NB_P1_ZC_SAMPLE,
+                            zeroCopy ? "zero-copy" : "copies");
+            }
+        }
+#endif
         if (le != cudaSuccess)
         {
             fprintf(stderr, NBODY_GPU_TAG " phase-1 GPU offload failed (%s); using the CPU path\n",
@@ -2452,10 +2779,16 @@ extern "C" __global__ void nbCUDAComputeMortonKernel(
     Morton128* __restrict__ d_morton,
     int* __restrict__ d_idx,
     const struct NBodyCUDATreeStatus* __restrict__ d_treeStatus,
+    int* __restrict__ d_flatS,
+    int* __restrict__ d_flatPresent,
     int nbody)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nbody) return;
+
+    /* Flat-tree bookkeeping, filled in by the level kernels below. */
+    d_flatS[i] = 0;
+    d_flatPresent[i] = 0;
 
     /* Root cell SIZE = d_treeStatus->radius (full edge length; bodies
      * live in [-rsize/2, +rsize/2]). Read once per kernel; the value
@@ -2515,59 +2848,65 @@ extern "C" __global__ void nbCUDAComputeMortonKernel(
  * removed; the Morton orchestrator below calls
  * nbCUDAComputeMortonKernel and thrust::sort_by_key directly. */
 
-/* Fused per-level kernel: count octants AND emit children in one
- * pass. Cell indices are allocated via atomicSub on d_treeStatus->bottom
- * — non-deterministic across runs, but the tree TOPOLOGY (which
- * bodies live under which cell) is deterministic from sorted-Morton
- * partitioning, which is what matters for downstream FP determinism:
+/* Morton tree levels.
  *
- *   - Summarization (line 2380) COMPACTS non-empty children into
- *     slots [0..n) in octant-iteration order, so its 8-child sum is
- *     deterministic from tree topology alone.
- *   - Force walk visits cells via d_child pointers; visit ORDER is
- *     determined by tree topology, not by cell indices.
+ * Level L splits every cell of depth L into its octants: a binary
+ * search for the 7 octant boundaries in the cell's range of the sorted
+ * keys, then one child slot per octant (empty, a body, or a new cell
+ * that is queued for level L + 1). Cell indices come from atomicSub on
+ * d_treeStatus->bottom, so they differ from run to run, but the tree
+ * (which bodies are under which cell) follows from the sorted keys
+ * alone, and summarization and the force walk only depend on that.
  *
- * Thus atomicSub-allocated cells give bit-identical likelihoods
- * across runs even though their integer indices differ.
- *
- * Each thread handles one cell from the level-in queue. New cells go
- * into the level-out queue at positions allocated via atomicAdd on
- * d_outCount. d_inCount/d_outCount are pure device-side counters: no
- * host syncs needed between levels. */
-extern "C" __global__ void nbCUDAMortonFusedKernel(
+ * A dwarf's tree has about 20 levels and most of them hold a handful
+ * of cells (40k bodies: 1 4 7 7 19 49 118 254 547 1202 2517 4566 5972
+ * 3269 603 75 6 1 1). A kernel launch costs more than such a level, so
+ * one launch of nbCUDAMortonLevelsKernel does either
+ *   - one level with more cells than a block has threads, a cell per
+ *     thread over the whole grid, or
+ *   - in block 0 alone, every following level that fits in one block
+ *     (a __syncthreads() between levels).
+ * d_lvlState holds the cells queued per level ([l], filled by level
+ * l - 1) and, per launch, the level it starts at ([NB_LVL_N + launch]):
+ * each launch reads its own entry and writes the next one, so the
+ * launches can be issued (and captured in a graph) without the host
+ * knowing how the levels fall. The two cell queues alternate by level
+ * parity. */
+__device__ __forceinline__ void nbMortonSplitCell(
+    const int c, const int depth,
     const Morton128* __restrict__ d_morton,
     const int* __restrict__ d_sortedIdx,
-    const int* __restrict__ d_lvlInCells,
-    const int* __restrict__ d_lvlInStart,
-    const int* __restrict__ d_lvlInEnd,
-    const int* __restrict__ d_lvlInDepth,
-    const int* __restrict__ d_inCount,
-    int* __restrict__ d_lvlOutCells,
-    int* __restrict__ d_lvlOutStart,
-    int* __restrict__ d_lvlOutEnd,
-    int* __restrict__ d_lvlOutDepth,
-    int* __restrict__ d_outCount,
+    const int* d_inCells, const int* d_inStart, const int* d_inEnd,
+    int* d_outCells, int* d_outStart, int* d_outEnd,
+    int* d_outCount,
     int* __restrict__ d_child,
     double* __restrict__ d_posX,
     double* __restrict__ d_posY,
     double* __restrict__ d_posZ,
     double* __restrict__ d_critRadii,
+    double* __restrict__ d_masses,
+    int* __restrict__ d_start,
+    double* __restrict__ d_quadXX,
+    double* __restrict__ d_quadXY,
+    double* __restrict__ d_quadXZ,
+    double* __restrict__ d_quadYY,
+    double* __restrict__ d_quadYZ,
+    double* __restrict__ d_quadZZ,
     struct NBodyCUDATreeStatus* d_treeStatus,
-    int nbody, int nNode)
+    int* __restrict__ d_flatLo,
+    int* __restrict__ d_flatHi,
+    int* __restrict__ d_flatP,
+    int* __restrict__ d_flatS,
+    int* __restrict__ d_flatPresent)
 {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    const int inCount = *d_inCount;
-    if (c >= inCount) return;
+    const int cellIdx = d_inCells[c];
+    const int start   = d_inStart[c];
+    const int end     = d_inEnd[c];
+    /* Cells that start at the same sorted body form a chain (each is the
+     * first child of the previous one); myP is this cell's place in it. */
+    const int myP     = d_flatP[cellIdx];
 
-    const int cellIdx = d_lvlInCells[c];
-    const int start   = d_lvlInStart[c];
-    const int end     = d_lvlInEnd[c];
-    const int depth   = d_lvlInDepth[c];
-
-    /* Per-cell depth tracking: bubble up to d_treeStatus->maxDepth so
-     * downstream kernels (quadMoments) see a consistent max-depth
-     * value. Each cell's `depth + 1` is the deepest LEVEL its
-     * children populate at; threads racing on atomicMax is fine. */
+    /* Deepest level any cell's children populate, for quadMoments. */
     atomicMax(&d_treeStatus->maxDepth, depth + 1);
 
     /* 128-bit Morton boundary search: 7 binary searches in the
@@ -2581,19 +2920,41 @@ extern "C" __global__ void nbCUDAMortonFusedKernel(
     boundaries[8] = end;
     if (depth <= 41)
     {
+        /* The seven searches side by side: each round issues its (up to
+         * seven) key loads together, so a cell costs about log2(range)
+         * load latencies and not seven times that. Each search is the
+         * same lower-bound search as before, so the boundaries are the
+         * same. */
+        int lo[8], hi[8];
         #pragma unroll
-        for (int o = 1; o < 8; ++o)
+        for (int o = 1; o < 8; ++o) { lo[o] = start; hi[o] = end; }
+        for (;;)
         {
-            int lo = start, hi = end;
-            while (lo < hi)
+            unsigned int oct[8];
+            bool any = false;
+            #pragma unroll
+            for (int o = 1; o < 8; ++o)
             {
-                int mid = (lo + hi) >> 1;
-                unsigned int oct = morton128_octant(d_morton[mid], depth);
-                if (oct < (unsigned int) o) lo = mid + 1;
-                else hi = mid;
+                if (lo[o] < hi[o])
+                {
+                    oct[o] = morton128_octant(d_morton[(lo[o] + hi[o]) >> 1], depth);
+                    any = true;
+                }
             }
-            boundaries[o] = lo;
+            if (!any) break;
+            #pragma unroll
+            for (int o = 1; o < 8; ++o)
+            {
+                if (lo[o] < hi[o])
+                {
+                    const int mid = (lo[o] + hi[o]) >> 1;
+                    if (oct[o] < (unsigned int) o) lo[o] = mid + 1;
+                    else hi[o] = mid;
+                }
+            }
         }
+        #pragma unroll
+        for (int o = 1; o < 8; ++o) boundaries[o] = lo[o];
     }
     else
     {
@@ -2609,12 +2970,11 @@ extern "C" __global__ void nbCUDAMortonFusedKernel(
         {
             boundaries[o] = start + (o * rangeLen) / 8;
         }
-        if (threadIdx.x == 0 && blockIdx.x == 0)
-            d_treeStatus->errorCode = 3;
+        d_treeStatus->errorCode = 3;
     }
 
-    /* Read parent cell geometry (set by boundingBox or by a previous
-     * level's emit for non-root cells). */
+    /* Cell geometry (set by boundingBox for the root, by the previous
+     * level for the others). */
     const double cx    = d_posX[cellIdx];
     const double cy    = d_posY[cellIdx];
     const double cz    = d_posZ[cellIdx];
@@ -2622,6 +2982,7 @@ extern "C" __global__ void nbCUDAMortonFusedKernel(
 
     const double cellSize = 0.5  * csize;
     const double offset   = 0.25 * csize;
+    const double nanD     = NB_DEV_NAN();
 
     #pragma unroll
     for (int o = 0; o < 8; ++o)
@@ -2638,26 +2999,16 @@ extern "C" __global__ void nbCUDAMortonFusedKernel(
         else if (cnt == 1)
         {
             d_child[slot] = d_sortedIdx[s];
+            d_flatPresent[s] = 1;
         }
         else if (depth + 1 > NBODY_CUDA_MAXDEPTH)
         {
-            /* MAXDEPTH overflow — matches legacy atomicCAS's behavior:
-             * legacy's split loop exits via `depth > NBODY_CUDA_MAXDEPTH`,
-             * after which `d_child[NSUB*n+j] = i` places the body
-             * currently being inserted, OVERWRITING the previously-placed
-             * body in that slot. Net effect: one body retained per slot,
-             * others lost; errorCode is set.
-             *
-             * The "i" body in legacy's race is determined by thread
-             * scheduling (not deterministic across runs with pinned, but
-             * deterministic without). To approximate legacy's choice, we
-             * keep the body with the HIGHEST body_idx in the range — the
-             * intuition is that legacy's stride-based body assignment
-             * (thread tid handles bodies tid, tid+inc, tid+2*inc, ...)
-             * tends to make higher-idx bodies "win" the deepest split
-             * because they're processed in later iterations of each
-             * thread's loop. This is an approximation, not bit-exact. */
+            /* Depth cap: as the legacy builder, one body stays in the
+             * slot, the others are lost, and errorCode reports it. The
+             * legacy choice of that body depended on thread timing;
+             * this keeps the last one of the range. */
             d_child[slot] = d_sortedIdx[e - 1];
+            d_flatPresent[e - 1] = 1;
             d_treeStatus->errorCode = 1;
         }
         else
@@ -2673,89 +3024,183 @@ extern "C" __global__ void nbCUDAMortonFusedKernel(
             d_posZ[newCell] = cnz;
             d_critRadii[newCell] = cellSize;
 
+            /* "Not summarized yet" markers, as nbCUDASummarizationClearKernel
+             * sets them (that launch is skipped after this builder). */
+            d_masses[newCell] = -1.0;
+            d_start[newCell]  = NBODY_CUDA_NULL_BODY;
+            if (d_quadXX)               /* useQuad */
+            {
+                d_quadXX[newCell] = nanD;
+                d_quadXY[newCell] = nanD;
+                d_quadXZ[newCell] = nanD;
+                d_quadYY[newCell] = nanD;
+                d_quadYZ[newCell] = nanD;
+                d_quadZZ[newCell] = nanD;
+            }
+
             d_child[slot] = newCell;
 
+            /* Flat-tree records. Only one cell per level starts at a
+             * given body and deeper levels run later, so the plain
+             * store leaves d_flatS[s] = chain length. */
+            {
+                const int newP = (s == start) ? myP + 1 : 0;
+                d_flatLo[newCell] = s;
+                d_flatHi[newCell] = e;
+                d_flatP[newCell]  = newP;
+                d_flatS[s]        = newP + 1;
+            }
+
             int q = atomicAdd(d_outCount, 1);
-            d_lvlOutCells[q] = newCell;
-            d_lvlOutStart[q] = s;
-            d_lvlOutEnd[q]   = e;
-            d_lvlOutDepth[q] = depth + 1;
+            d_outCells[q] = newCell;
+            d_outStart[q] = s;
+            d_outEnd[q]   = e;
         }
     }
 }
 
-/* Tiny kernel: in_count = out_count; out_count = 0. */
-extern "C" __global__ void nbCUDAMortonSwapCountersKernel(int* d_inCount, int* d_outCount)
-{
-    if (threadIdx.x == 0 && blockIdx.x == 0)
-    {
-        *d_inCount = *d_outCount;
-        *d_outCount = 0;
-    }
-}
+#define NB_MORTON_SPLIT(c, L)                                               \
+    nbMortonSplitCell((c), (L), d_morton, d_sortedIdx,                      \
+        ((L) & 1) ? d_qCellsB : d_qCellsA,                                  \
+        ((L) & 1) ? d_qStartB : d_qStartA,                                  \
+        ((L) & 1) ? d_qEndB   : d_qEndA,                                    \
+        ((L) & 1) ? d_qCellsA : d_qCellsB,                                  \
+        ((L) & 1) ? d_qStartA : d_qStartB,                                  \
+        ((L) & 1) ? d_qEndA   : d_qEndB,                                    \
+        d_lvlState + (L) + 1,                                               \
+        d_child, d_posX, d_posY, d_posZ, d_critRadii, d_masses, d_start,    \
+        d_quadXX, d_quadXY, d_quadXZ, d_quadYY, d_quadYZ, d_quadZZ,         \
+        d_treeStatus, d_flatLo, d_flatHi, d_flatP, d_flatS, d_flatPresent)
 
-/* Tiny kernel: seed the level-in queue with the root cell AND set
- * counters (in_count=1, out_count=0). One thread does all of it. */
-extern "C" __global__ void nbCUDAMortonSeedRootKernel(int* d_lvlInCells,
-                                           int* d_lvlInStart,
-                                           int* d_lvlInEnd,
-                                           int* d_lvlInDepth,
-                                           int* d_inCount,
-                                           int* d_outCount,
+extern "C" __global__ void nbCUDAMortonLevelsKernel(
+    const Morton128* __restrict__ d_morton,
+    const int* __restrict__ d_sortedIdx,
+    int* d_qCellsA, int* d_qStartA, int* d_qEndA,
+    int* d_qCellsB, int* d_qStartB, int* d_qEndB,
+    int* d_lvlState,
+    int* __restrict__ d_child,
+    double* __restrict__ d_posX,
+    double* __restrict__ d_posY,
+    double* __restrict__ d_posZ,
+    double* __restrict__ d_critRadii,
+    double* __restrict__ d_masses,
+    int* __restrict__ d_start,
+    double* __restrict__ d_quadXX,
+    double* __restrict__ d_quadXY,
+    double* __restrict__ d_quadXZ,
+    double* __restrict__ d_quadYY,
+    double* __restrict__ d_quadYZ,
+    double* __restrict__ d_quadZZ,
+    struct NBodyCUDATreeStatus* d_treeStatus,
+    int* __restrict__ d_flatLo,
+    int* __restrict__ d_flatHi,
+    int* __restrict__ d_flatP,
+    int* __restrict__ d_flatS,
+    int* __restrict__ d_flatPresent,
+    int launch, int maxLevel)
+{
+    const int tid   = (int) threadIdx.x;
+    const int nthr  = (int) blockDim.x;
+    int* const d_cursor = d_lvlState + NB_LVL_N;
+
+    int L   = d_cursor[launch];
+    int cnt = (L < maxLevel) ? d_lvlState[L] : 0;
+
+    if (cnt > nthr)
+    {
+        /* One level, a cell per thread over the whole grid. */
+        if (blockIdx.x == 0 && tid == 0) d_cursor[launch + 1] = L + 1;
+        const int c = (int) (blockIdx.x * blockDim.x) + tid;
+        if (c < cnt) NB_MORTON_SPLIT(c, L);
+        return;
+    }
+
+    /* Levels that fit in one block: block 0 runs them one after another.
+     * Every thread of the block sees the same L and cnt. */
+    if (blockIdx.x != 0) return;
+    while (cnt > 0 && cnt <= nthr)
+    {
+        if (tid < cnt) NB_MORTON_SPLIT(tid, L);
+        __syncthreads();
+        ++L;
+        cnt = (L < maxLevel) ? NBODY_SYNC_LOADI(d_lvlState, L) : 0;
+    }
+    if (tid == 0) d_cursor[launch + 1] = L;
+}
+#undef NB_MORTON_SPLIT
+
+/* Seed: the root cell in queue A, level counts and launch cursors
+ * zeroed, cell allocation restarted. One thread does all of it. */
+extern "C" __global__ void nbCUDAMortonSeedRootKernel(int* d_qCellsA,
+                                           int* d_qStartA,
+                                           int* d_qEndA,
+                                           int* d_lvlState,
+                                           struct NBodyCUDATreeStatus* d_treeStatus,
+                                           int* d_flatLo,
+                                           int* d_flatHi,
+                                           int* d_flatP,
+                                           int* d_flatS,
                                            int nNode,
                                            int nbody)
 {
     if (threadIdx.x == 0 && blockIdx.x == 0)
     {
-        d_lvlInCells[0] = nNode;
-        d_lvlInStart[0] = 0;
-        d_lvlInEnd[0]   = nbody;
-        d_lvlInDepth[0] = 0;
-        *d_inCount  = 1;
-        *d_outCount = 0;
+        d_flatLo[nNode] = 0;
+        d_flatHi[nNode] = nbody;
+        d_flatP[nNode]  = 0;
+        d_flatS[0]      = 1;
+        d_qCellsA[0] = nNode;
+        d_qStartA[0] = 0;
+        d_qEndA[0]   = nbody;
+        for (int l = 0; l < 2 * NB_LVL_N; ++l) d_lvlState[l] = 0;
+        d_lvlState[0] = 1;
+        /* Cell allocation restarts at the top, so a build can be repeated
+         * (the value the bounding-box kernel sets). */
+        d_treeStatus->bottom = nNode;
     }
 }
 #endif /* !NBODY_CUDA_DRIVER_API (device code) */
 
-/* ============================================================
- * nbCUDABuildTreeMorton — full deterministic tree builder.
- * ============================================================
- *
- * Phases:
- *   1. Compute Morton code per body and seed the sort permutation.
- *   2. thrust::sort_by_key on (morton, body_idx). Output sorted in
- *      ascending Morton order.
- *   3. Seed the level queue with the root cell covering [0, nbody)
- *      at depth 0.
- *   4. Loop: while inCount > 0 and depth <= MAXDEPTH:
- *      4a. Count kernel: per-cell, find 8 octant boundaries via
- *          binary search; set predicate[i] = 1 if octant i has >=2
- *          bodies.
- *      4b. thrust::exclusive_scan over predicate -> offsets.
- *      4c. Read offsets[N-1] + predicate[N-1] = totalNew via a
- *          pinned-host async readback.
- *      4d. Emit kernel: allocate (oldBottom-1, oldBottom-2, ...)
- *          deterministically, write d_child slots, set new cell
- *          geometry, enqueue children in out-queue.
- *      4e. oldBottom -= totalNew; swap in/out; inCount = totalNew.
- *   5. Write final bottom to d_treeStatus->bottom.
- *
- * The reads in 4c are the only host syncs. With max ~21 levels per
- * step and ~17000 steps per WU, that's ~360K sync points. Each sync
- * is ~10us, so ~3.6s of sync overhead per WU. Acceptable given the
- * determinism win.
- */
-/* Per-phase timers, enabled by NBODY_BUILDTREE_MORTON_PROFILE=1. The
- * first NBODY_MORTON_PROFILE_STEPS calls write a CSV row to stderr
- * with elapsed microseconds per phase. */
-#define NBODY_MORTON_PROFILE_STEPS 5
+static int nbCUDAUseFlatWalk(void);
+#ifndef NBODY_CUDA_DRIVER_API
+extern "C" __global__ void nbCUDAFlatScanKernel(const int* __restrict__ d_flatS,
+                                                const int* __restrict__ d_flatPresent,
+                                                int* __restrict__ d_flatT,
+                                                int* __restrict__ d_blockSum,
+                                                int nbody, int pass);
+#endif
 
-/* Issue the entire Morton tree-build pipeline onto `stream`. Used
- * both to capture the CUDA graph (first call) and as the fallback
- * if graph launch isn't available. All kernels are launched on
- * `stream` so they can be captured into a single graph. */
+/* Developer timing of the parts of the Morton build (NBODY_MORTON_PROF=1):
+ * the build then runs without its graph, with a wait after each part,
+ * and prints the totals every 500 builds. Not for production runs. */
+static int nbMortonProfOn(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("NBODY_MORTON_PROF"); on = (e && atoi(e) > 0) ? 1 : 0; }
+    return on;
+}
+static double nbMortonProfAcc[6];
+static double nbMortonProfLaunch[24];   /* per level launch */
+static double nbMortonProfLast;
+static long   nbMortonProfCalls;
+static void nbMortonProfMark(int part, cudaStream_t stream)
+{
+    if (!nbMortonProfOn()) return;
+    struct timespec t;
+    if (part >= 0) cudaStreamSynchronize(stream);
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const double now = (double) t.tv_sec + 1.0e-9 * (double) t.tv_nsec;
+    if (part >= 0) nbMortonProfAcc[part] += now - nbMortonProfLast;
+    nbMortonProfLast = now;
+}
+
+/* Issue the whole Morton tree build onto `stream` (captured into a
+ * graph by nbCUDAMortonRun): keys, sort of the top 3 * levels key
+ * bits, seed, `launches` level launches, and the level state back to
+ * the host. */
 static cudaError_t nbCUDAMortonRecord(struct NBodyCUDABuffers* buffers,
                                       int nbody, int nNode,
+                                      int levels, int launches,
                                       cudaStream_t stream)
 {
     cudaError_t err;
@@ -2763,14 +3208,21 @@ static cudaError_t nbCUDAMortonRecord(struct NBodyCUDABuffers* buffers,
     const int block = NBODY_CUDA_BLOCK;
     const int grid  = (nbody + block - 1) / block;
 
-    /* Phase 1: Morton compute → *Scratch arrays. */
-    NB_LAUNCH_S(nbCUDAComputeMortonKernel, grid, block, 0, stream, 
+    /* Keys -> *Scratch arrays. */
+    NB_LAUNCH_S(nbCUDAComputeMortonKernel, grid, block, 0, stream,
         buffers->d_posX, buffers->d_posY, buffers->d_posZ,
         buffers->d_mortonScratch, buffers->d_sortedIdxScratch,
-        buffers->d_treeStatus, nbody);
+        buffers->d_treeStatus, buffers->d_flatS, buffers->d_flatPresent, nbody);
     if ((err = cudaGetLastError()) != cudaSuccess) return err;
+    nbMortonProfMark(0, stream);
 
-    /* Phase 2: CUB radix sort, decomposer-driven, on the same stream. */
+    /* Radix sort. `levels` levels of the tree only look at the top
+     * 3 * levels bits of the 126-bit key, so only those are sorted
+     * (the caller checks that the tree ended within `levels` levels,
+     * which also means no two bodies share those bits: the order is
+     * then the full-key order). */
+    int sortBegin = 126 - 3 * levels;
+    if (sortBegin < 0) sortBegin = 0;
 #ifndef NBODY_CUDA_DRIVER_API
     err = cub::DeviceRadixSort::SortPairs(
         buffers->d_sortTempStorage, buffers->sortTempBytes,
@@ -2780,59 +3232,323 @@ static cudaError_t nbCUDAMortonRecord(struct NBodyCUDABuffers* buffers,
         (int*)             buffers->d_sortedIdx,
         nbody,
         Morton128Decomposer{},
-        0, 128, stream);
+        sortBegin, 126, stream);
 #else
     err = nbWinRadixSortPairs(buffers->d_mortonScratch, buffers->d_morton,
                               buffers->d_sortedIdxScratch, buffers->d_sortedIdx,
                               buffers->d_sortTempStorage, buffers->sortTempBytes,
-                              nbody, stream);
+                              nbody, sortBegin, stream);
 #endif
     if (err != cudaSuccess) return err;
+    nbMortonProfMark(1, stream);
 
-    /* Phase 3: seed root cell + reset counters. */
-    NB_LAUNCH_S(nbCUDAMortonSeedRootKernel, 1, 32, 0, stream, 
-        buffers->d_lvlInCells, buffers->d_lvlInStart,
-        buffers->d_lvlInEnd,   buffers->d_lvlInDepth,
-        buffers->d_lvlInCount, buffers->d_lvlOutCount,
+    NB_LAUNCH_S(nbCUDAMortonSeedRootKernel, 1, 32, 0, stream,
+        buffers->d_lvlInCells, buffers->d_lvlInStart, buffers->d_lvlInEnd,
+        buffers->d_lvlState, buffers->d_treeStatus,
+        buffers->d_flatLo, buffers->d_flatHi, buffers->d_flatP, buffers->d_flatS,
         nNode, nbody);
     if ((err = cudaGetLastError()) != cudaSuccess) return err;
 
-    /* Phase 4: alternating fused + swap-counter, MAXDEPTH+1 iterations.
-     * Pointers alternate per iteration so each iteration's `in` =
-     * previous iteration's `out`. The pointer pairs cycle through
-     * 2 values, so we just swap on host between launches. The kernel
-     * args differ per iteration, baking into separate graph nodes. */
-    int* lvlInCells   = buffers->d_lvlInCells;
-    int* lvlInStart   = buffers->d_lvlInStart;
-    int* lvlInEnd     = buffers->d_lvlInEnd;
-    int* lvlInDepth   = buffers->d_lvlInDepth;
-    int* lvlOutCells  = buffers->d_lvlOutCells;
-    int* lvlOutStart  = buffers->d_lvlOutStart;
-    int* lvlOutEnd    = buffers->d_lvlOutEnd;
-    int* lvlOutDepth  = buffers->d_lvlOutDepth;
-    for (int level = 0; level <= NBODY_CUDA_MAXDEPTH; ++level)
+    for (int launch = 0; launch < launches; ++launch)
     {
-        NB_LAUNCH_S(nbCUDAMortonFusedKernel, grid, block, 0, stream, 
+        NB_LAUNCH_S(nbCUDAMortonLevelsKernel, grid, block, 0, stream,
             buffers->d_morton, buffers->d_sortedIdx,
-            lvlInCells, lvlInStart, lvlInEnd, lvlInDepth,
-            buffers->d_lvlInCount,
-            lvlOutCells, lvlOutStart, lvlOutEnd, lvlOutDepth,
-            buffers->d_lvlOutCount,
+            buffers->d_lvlInCells,  buffers->d_lvlInStart,  buffers->d_lvlInEnd,
+            buffers->d_lvlOutCells, buffers->d_lvlOutStart, buffers->d_lvlOutEnd,
+            buffers->d_lvlState,
             buffers->d_child,
             buffers->d_posX, buffers->d_posY, buffers->d_posZ,
             buffers->d_critRadii,
+            buffers->d_masses, buffers->d_start,
+            buffers->d_quadXX, buffers->d_quadXY, buffers->d_quadXZ,
+            buffers->d_quadYY, buffers->d_quadYZ, buffers->d_quadZZ,
             buffers->d_treeStatus,
-            nbody, nNode);
-        NB_LAUNCH_S(nbCUDAMortonSwapCountersKernel, 1, 32, 0, stream, 
-            buffers->d_lvlInCount, buffers->d_lvlOutCount);
-        { int* t = lvlInCells; lvlInCells = lvlOutCells; lvlOutCells = t; }
-        { int* t = lvlInStart; lvlInStart = lvlOutStart; lvlOutStart = t; }
-        { int* t = lvlInEnd;   lvlInEnd   = lvlOutEnd;   lvlOutEnd   = t; }
-        { int* t = lvlInDepth; lvlInDepth = lvlOutDepth; lvlOutDepth = t; }
+            buffers->d_flatLo, buffers->d_flatHi, buffers->d_flatP,
+            buffers->d_flatS, buffers->d_flatPresent,
+            launch, levels);
+        if (nbMortonProfOn() && launch < 24)
+        {
+            /* per-launch time: taken out of part 2 again below */
+            const double before = nbMortonProfAcc[5];
+            nbMortonProfMark(5, stream);
+            nbMortonProfLaunch[launch] += nbMortonProfAcc[5] - before;
+        }
     }
-    return cudaGetLastError();
+    if ((err = cudaGetLastError()) != cudaSuccess) return err;
+    nbMortonProfMark(2, stream);
+
+    /* Depth-first node index scan for the flat force walk (after the
+     * last level: it reads the per-body cell counts the levels wrote). */
+    if (nbCUDAUseFlatWalk())
+    {
+        /* Two passes over a grid of blocks (see the kernel). The level
+         * queues are free once the last level has run, so the first one
+         * holds the per-block sums. */
+        const int sgrid = (nbody + NB_SCAN_THREADS - 1) / NB_SCAN_THREADS;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            NB_LAUNCH_S(nbCUDAFlatScanKernel, sgrid, NB_SCAN_THREADS, 0, stream,
+                (const int*) buffers->d_flatS, (const int*) buffers->d_flatPresent,
+                buffers->d_flatT, buffers->d_lvlInCells, nbody, pass);
+        }
+        if ((err = cudaGetLastError()) != cudaSuccess) return err;
+    }
+    nbMortonProfMark(3, stream);
+
+    return cudaMemcpyAsync(buffers->h_lvlState, buffers->d_lvlState,
+                           2 * NB_LVL_N * sizeof(int),
+                           cudaMemcpyDeviceToHost, stream);
 }
 
+/* Run the Morton build for (levels, launches) and wait for it. The
+ * graph for a pair is captured on first use; the table holds the few
+ * pairs a run moves between and reuses its slots in turn when full. */
+static NBodyStatus_int nbCUDAMortonRun(struct NBodyCUDABuffers* buffers,
+                                       int nbody, int nNode, int levels, int launches)
+{
+    cudaError_t err;
+    int g;
+    if (nbMortonProfOn())
+    {
+        cudaStreamSynchronize(buffers->mortonStream);     /* what earlier kernels still owe is not the build's */
+        nbMortonProfMark(-1, buffers->mortonStream);
+        if ((err = nbCUDAMortonRecord(buffers, nbody, nNode, levels, launches, buffers->mortonStream)) != cudaSuccess) {
+            fprintf(stderr, NBODY_GPU_TAG " morton record (profile): %s\n", cudaGetErrorString(err));
+            return NBODY_CUDA_ERROR;
+        }
+        nbMortonProfMark(4, buffers->mortonStream);
+        if (++nbMortonProfCalls % 500 == 0)
+            fprintf(stderr, "[morton-prof] %ld builds (levels %d, launches %d): keys %.3f  sort %.3f  seed+levels %.3f  scan %.3f  copy %.3f ms per build\n",
+                    nbMortonProfCalls, levels, launches,
+                    1000.0 * nbMortonProfAcc[0] / nbMortonProfCalls, 1000.0 * nbMortonProfAcc[1] / nbMortonProfCalls,
+                    1000.0 * (nbMortonProfAcc[2] + nbMortonProfAcc[5]) / nbMortonProfCalls, 1000.0 * nbMortonProfAcc[3] / nbMortonProfCalls,
+                    1000.0 * nbMortonProfAcc[4] / nbMortonProfCalls);
+        if (nbMortonProfCalls % 500 == 0)
+        {
+            fprintf(stderr, "[morton-prof] level launches, us each:");
+            for (int l = 0; l < launches && l < 24; ++l)
+                fprintf(stderr, " %.0f", 1.0e6 * nbMortonProfLaunch[l] / nbMortonProfCalls);
+            fprintf(stderr, "\n");
+        }
+        return NBODY_CUDA_SUCCESS;
+    }
+    for (g = 0; g < buffers->mortonGraphCount; ++g)
+    {
+        if (buffers->mortonGraphs[g].levels == levels && buffers->mortonGraphs[g].launches == launches)
+            break;
+    }
+    if (g == buffers->mortonGraphCount)
+    {
+        if (buffers->mortonGraphCount < NB_MORTON_GRAPHS)
+        {
+            g = buffers->mortonGraphCount++;
+        }
+        else
+        {
+            g = buffers->mortonGraphNext;
+            buffers->mortonGraphNext = (g + 1) % NB_MORTON_GRAPHS;
+            if (buffers->mortonGraphs[g].exec)  cudaGraphExecDestroy(buffers->mortonGraphs[g].exec);
+            if (buffers->mortonGraphs[g].graph) cudaGraphDestroy(buffers->mortonGraphs[g].graph);
+        }
+        buffers->mortonGraphs[g].levels   = -1;    /* not usable until instantiated */
+        buffers->mortonGraphs[g].launches = -1;
+        buffers->mortonGraphs[g].graph    = NULL;
+        buffers->mortonGraphs[g].exec     = NULL;
+
+        if ((err = cudaStreamBeginCapture(buffers->mortonStream,
+                                          cudaStreamCaptureModeThreadLocal)) != cudaSuccess) {
+            fprintf(stderr, NBODY_GPU_TAG " morton graph beginCapture: %s\n", cudaGetErrorString(err));
+            return NBODY_CUDA_ERROR;
+        }
+        if ((err = nbCUDAMortonRecord(buffers, nbody, nNode, levels, launches, buffers->mortonStream)) != cudaSuccess) {
+            cudaStreamEndCapture(buffers->mortonStream, &buffers->mortonGraphs[g].graph);
+            fprintf(stderr, NBODY_GPU_TAG " morton record (capture): %s\n", cudaGetErrorString(err));
+            return NBODY_CUDA_ERROR;
+        }
+        if ((err = cudaStreamEndCapture(buffers->mortonStream, &buffers->mortonGraphs[g].graph)) != cudaSuccess) {
+            fprintf(stderr, NBODY_GPU_TAG " morton graph endCapture: %s\n", cudaGetErrorString(err));
+            return NBODY_CUDA_ERROR;
+        }
+        if ((err = cudaGraphInstantiate(&buffers->mortonGraphs[g].exec,
+                                         buffers->mortonGraphs[g].graph,
+                                         nullptr, nullptr, 0)) != cudaSuccess) {
+            fprintf(stderr, NBODY_GPU_TAG " morton graph instantiate: %s\n", cudaGetErrorString(err));
+            return NBODY_CUDA_ERROR;
+        }
+        buffers->mortonGraphs[g].levels   = levels;
+        buffers->mortonGraphs[g].launches = launches;
+    }
+
+    if ((err = cudaGraphLaunch(buffers->mortonGraphs[g].exec, buffers->mortonStream)) != cudaSuccess) {
+        fprintf(stderr, NBODY_GPU_TAG " morton graph launch: %s\n", cudaGetErrorString(err));
+        return NBODY_CUDA_ERROR;
+    }
+    /* This is where a step waits for the GPU (everything issued since
+     * the previous step's build, then this build). A wait of many
+     * seconds means a kernel loop ran into its guard or the card was
+     * held up: say so, and stop at once if a guard fired, because the
+     * state is no longer valid. */
+    struct timespec w0, w1;
+    clock_gettime(CLOCK_MONOTONIC, &w0);
+    if ((err = cudaStreamSynchronize(buffers->mortonStream)) != cudaSuccess) {
+        fprintf(stderr, NBODY_GPU_TAG " morton stream sync: %s\n", cudaGetErrorString(err));
+        return NBODY_CUDA_ERROR;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &w1);
+    const double waited = (double) (w1.tv_sec - w0.tv_sec) + 1.0e-9 * (double) (w1.tv_nsec - w0.tv_nsec);
+    if (waited > NB_SLOW_STEP_SECONDS)
+    {
+        const int code = nbCUDABuffersGetErrorCode(buffers);
+        fprintf(stderr, NBODY_GPU_TAG " a step waited %.1f s for the GPU (errorCode %d)\n", waited, code);
+        if (code < 0 || (code >= NB_ERR_WALK_ORDER && code <= NB_ERR_QUAD_STALLED))
+        {
+            fprintf(stderr, NBODY_GPU_TAG " a GPU kernel loop was cut short: stopping, the state is not valid\n");
+            return NBODY_CUDA_ERROR;
+        }
+    }
+    return NBODY_CUDA_SUCCESS;
+}
+
+/* Grid for the summarization and quadrupole-moment kernels. Their
+ * threads wait for child cells that other threads of the same launch
+ * finish, so no thread may ever wait for a block that has not been
+ * dispatched yet: on a shared AMD card nothing guarantees that the rest
+ * of a launch follows promptly (or at all, while its resident threads
+ * spin), and the result is a kernel that never returns.
+ *
+ * Thread g takes the cells base + g, base + g + inc, ... (inc = threads
+ * in the grid). A child always has a lower index than its parent. With
+ * inc at least the number of cells a tree can have, each thread has at
+ * most one cell, so every child is in the same block or in an earlier
+ * one, and blocks are dispatched in order: a resident block then only
+ * waits for blocks that are resident or done. (With the former grid of
+ * 2 x numSMs a thread's second cell could depend on a first cell of a
+ * later block.) Extra blocks find no cell and return at once. */
+static int nbCUDASpinGrid(const struct NBodyCUDABuffers* buffers, int nNode)
+{
+    const int block = NBODY_CUDA_BLOCK;
+    const int cells = nNode - buffers->nbody + 1;          /* cell indices are nbody..nNode */
+    const int grid  = (cells + NBODY_GPU_WARPSIZE + block - 1) / block;
+    return grid < 1 ? 1 : grid;
+}
+
+/* Developer diagnostic (called by the NBODY_GPU_PROFILE timer when the
+ * summarization or quadrupole kernel took seconds): describe which
+ * cells were left unfinished and which threads own them. The kernels
+ * give thread g (block g / 64) the cells base + g, base + g + inc, ...
+ * in rising order, so a thread whose first unfinished cell has every
+ * child ready never handled a cell it could have ("origin"); a thread
+ * whose first unfinished cell has an unfinished child merely gave up
+ * waiting. `quad` selects the readiness test. */
+extern "C" void nbCUDADumpStall(const struct NBodyCUDABuffers* buffers, int quad)
+{
+    if (!buffers || !buffers->d_treeStatus) return;
+    const int nbody = buffers->nbody;
+    const int nNode = buffers->nNode;
+    struct NBodyCUDATreeStatus ts;
+    double* mass = (double*) malloc((size_t) (nNode + 1) * sizeof(double));
+    double* qxx  = (double*) malloc((size_t) (nNode + 1) * sizeof(double));
+    int*    chl  = (int*)    malloc((size_t) (nNode + 1) * NBODY_CUDA_NSUB * sizeof(int));
+    if (!mass || !qxx || !chl) { free(mass); free(qxx); free(chl); return; }
+    cudaError_t e = cudaMemcpy(&ts, buffers->d_treeStatus, sizeof(ts), cudaMemcpyDeviceToHost);
+    if (e == cudaSuccess) e = cudaMemcpy(mass, buffers->d_masses, (size_t) (nNode + 1) * sizeof(double), cudaMemcpyDeviceToHost);
+    if (e == cudaSuccess) e = cudaMemcpy(chl, buffers->d_child, (size_t) (nNode + 1) * NBODY_CUDA_NSUB * sizeof(int), cudaMemcpyDeviceToHost);
+    if (e == cudaSuccess && quad && buffers->d_quadXX)
+        e = cudaMemcpy(qxx, buffers->d_quadXX, (size_t) (nNode + 1) * sizeof(double), cudaMemcpyDeviceToHost);
+    if (e != cudaSuccess)
+    {
+        fprintf(stderr, "[stall-dump] read failed: %s\n", cudaGetErrorString(e));
+        free(mass); free(qxx); free(chl);
+        return;
+    }
+    #define NB_DUMP_READY(c) ((c) < nbody ? 1 : (quad ? !(qxx[c] != qxx[c]) : !(mass[c] < 0.0)))
+    const int bottom = ts.bottom;
+    const int block  = NBODY_CUDA_BLOCK;
+    const int grid   = nbCUDASpinGrid(buffers, nNode);
+    const int inc    = block * grid;
+    const int base   = bottom & (-NBODY_GPU_WARPSIZE);
+    fprintf(stderr, "[stall-dump] %s: bottom=%d nNode=%d nbody=%d grid=%d inc=%d errorCode=%d guard=%d maxDepth=%d\n",
+            quad ? "quadMoments" : "summarization", bottom, nNode, nbody, grid, inc, ts.errorCode, ts.assertionLine, ts.maxDepth);
+    int unfinished = 0, badChild = 0, lowest = -1;
+    for (int c = bottom; c <= nNode; ++c)
+    {
+        if (c < nbody) continue;
+        if (!NB_DUMP_READY(c)) { ++unfinished; if (lowest < 0) lowest = c; }
+        for (int i = 0; i < NBODY_CUDA_NSUB; ++i)
+        {
+            const int ch = chl[NBODY_CUDA_NSUB * c + i];
+            if (ch > nNode || (ch >= nbody && ch < bottom) || ch >= c)
+            {
+                if (badChild < 8) fprintf(stderr, "[stall-dump]   cell %d slot %d: child %d is outside this tree\n", c, i, ch);
+                ++badChild;
+            }
+        }
+    }
+    fprintf(stderr, "[stall-dump] cells %d, unfinished %d (lowest %d), child links outside the tree %d\n",
+            nNode - bottom + 1, unfinished, lowest, badChild);
+    int origins = 0, gaveUp = 0, done = 0, shown = 0;
+    int* originPerBlock = (int*) calloc((size_t) grid, sizeof(int));
+    for (int g = 0; g < inc && originPerBlock; ++g)
+    {
+        int k = base + g;
+        if (k < bottom) k += inc;
+        int finishedBefore = 0, first = -1;
+        for (; k <= nNode; k += inc)
+        {
+            if (!NB_DUMP_READY(k)) { first = k; break; }
+            ++finishedBefore;
+        }
+        if (first < 0) { ++done; continue; }
+        int waitingOn = -1;
+        for (int i = 0; i < NBODY_CUDA_NSUB; ++i)
+        {
+            const int ch = chl[NBODY_CUDA_NSUB * first + i];
+            if (ch >= 0 && ch <= nNode && !NB_DUMP_READY(ch)) { waitingOn = ch; break; }
+        }
+        if (waitingOn >= 0) { ++gaveUp; continue; }
+        ++origins;
+        originPerBlock[g / block]++;
+        if (shown < 24)
+        {
+            ++shown;
+            fprintf(stderr, "[stall-dump]   origin thread %d (block %d, wave %d, lane %d): finished %d cells, then left cell %d (children ready:",
+                    g, g / block, (g % block) / NBODY_GPU_WARPSIZE, g % NBODY_GPU_WARPSIZE, finishedBefore, first);
+            for (int i = 0; i < NBODY_CUDA_NSUB; ++i)
+            {
+                const int ch = chl[NBODY_CUDA_NSUB * first + i];
+                if (ch >= 0) fprintf(stderr, " %d", ch);
+            }
+            fprintf(stderr, ") mass=%g\n", mass[first]);
+        }
+    }
+    fprintf(stderr, "[stall-dump] threads: %d finished everything, %d gave up waiting, %d origins\n", done, gaveUp, origins);
+    if (originPerBlock)
+    {
+        fprintf(stderr, "[stall-dump] origin threads per block:");
+        for (int b = 0; b < grid; ++b) if (originPerBlock[b]) fprintf(stderr, " b%d=%d", b, originPerBlock[b]);
+        fprintf(stderr, "\n");
+    }
+    #undef NB_DUMP_READY
+    free(originPerBlock); free(mass); free(qxx); free(chl);
+}
+
+/* Deterministic Morton tree build.
+ *
+ * The build used to sort the whole 128-bit key and issue MAXDEPTH + 1
+ * level launches every step, although a 40k-body dwarf needs about 20
+ * levels and most of those fit in one launch (nbCUDAMortonLevelsKernel).
+ * It now sorts the top 3 * mortonLevels key bits and issues
+ * mortonLaunches launches, where
+ *   mortonLevels   = levels the previous step's tree used + 2
+ *   mortonLaunches = launches the previous step's tree used + 1.
+ *
+ * The result is the same tree. Level l only looks at key bits above
+ * 126 - 3 (l + 1), and no level at or beyond mortonLevels is run. If
+ * no cell is left to split where the launches stopped, every pair of
+ * bodies was separated within the sorted bits, so the partial sort
+ * produced the full-key order and the tree is complete. Otherwise (the
+ * tree outgrew either number within one step) the build is repeated
+ * from scratch with the full key and every launch. */
 extern "C" NBodyStatus_int nbCUDABuildTreeMorton(struct NBodyCUDABuffers* buffers,
                                                  int nbody,
                                                  int nNode)
@@ -2840,83 +3556,49 @@ extern "C" NBodyStatus_int nbCUDABuildTreeMorton(struct NBodyCUDABuffers* buffer
     if (!buffers || !buffers->d_treeStatus || !buffers->d_child) return NBODY_CUDA_ERROR;
     if (!buffers->d_morton || !buffers->d_sortedIdx) return NBODY_CUDA_ERROR;
     if (nbody != buffers->nbody) return NBODY_CUDA_ERROR;
-    if (!buffers->mortonStream) return NBODY_CUDA_ERROR;
+    if (!buffers->mortonStream || !buffers->h_lvlState) return NBODY_CUDA_ERROR;
 
-    static int profileCachedFlag = -1;
-    static int profileStepCount = 0;
-    if (profileCachedFlag < 0) {
-        const char* e = getenv("NBODY_BUILDTREE_MORTON_PROFILE");
-        profileCachedFlag = (e && e[0] && e[0] != '0') ? 1 : 0;
-    }
-    int doProfile = profileCachedFlag && (profileStepCount < NBODY_MORTON_PROFILE_STEPS);
-
-    auto syncNow = [](){ cudaDeviceSynchronize(); };
-    struct timespec t0, t1, t2, t3, t4, t5;
-    if (doProfile) {
-        syncNow();
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-    }
-    cudaError_t err;
-
-    /* opt #24: capture-and-replay via CUDA graphs. First call captures
-     * the entire Morton pipeline onto buffers->mortonStream and
-     * instantiates an executable graph; subsequent calls replay the
-     * graph (single launch instead of ~50 individual kernel launches).
-     *
-     * After launching (capture or replay), cudaStreamSynchronize the
-     * mortonStream so the subsequent default-stream pipeline (Sort,
-     * Summarization, etc.) sees the new tree. */
-    if (!buffers->mortonGraphCaptured)
+    const int maxLevels = NBODY_CUDA_MAXDEPTH + 1;   /* also enough launches: each does >= 1 level */
+    static int fixedLevels = -1;   /* NBODY_MORTON_LEVELS=all: full key, every launch (developer switch) */
+    if (fixedLevels < 0)
     {
-        if ((err = cudaStreamBeginCapture(buffers->mortonStream,
-                                          cudaStreamCaptureModeThreadLocal)) != cudaSuccess) {
-            fprintf(stderr, NBODY_GPU_TAG " morton graph beginCapture: %s\n", cudaGetErrorString(err));
-            return NBODY_CUDA_ERROR;
-        }
-        if ((err = nbCUDAMortonRecord(buffers, nbody, nNode, buffers->mortonStream)) != cudaSuccess) {
-            cudaStreamEndCapture(buffers->mortonStream, &buffers->mortonGraph);
-            fprintf(stderr, NBODY_GPU_TAG " morton record (capture): %s\n", cudaGetErrorString(err));
-            return NBODY_CUDA_ERROR;
-        }
-        if ((err = cudaStreamEndCapture(buffers->mortonStream, &buffers->mortonGraph)) != cudaSuccess) {
-            fprintf(stderr, NBODY_GPU_TAG " morton graph endCapture: %s\n", cudaGetErrorString(err));
-            return NBODY_CUDA_ERROR;
-        }
-        if ((err = cudaGraphInstantiate(&buffers->mortonGraphExec,
-                                         buffers->mortonGraph,
-                                         nullptr, nullptr, 0)) != cudaSuccess) {
-            fprintf(stderr, NBODY_GPU_TAG " morton graph instantiate: %s\n", cudaGetErrorString(err));
-            return NBODY_CUDA_ERROR;
-        }
-        buffers->mortonGraphCaptured = 1;
+        const char* e = getenv("NBODY_MORTON_LEVELS");
+        fixedLevels = (e && strcmp(e, "all") == 0) ? 1 : 0;
     }
 
-    if ((err = cudaGraphLaunch(buffers->mortonGraphExec, buffers->mortonStream)) != cudaSuccess) {
-        fprintf(stderr, NBODY_GPU_TAG " morton graph launch: %s\n", cudaGetErrorString(err));
+    int levels   = fixedLevels ? maxLevels : buffers->mortonLevels;
+    int launches = fixedLevels ? maxLevels : buffers->mortonLaunches;
+    if (levels < 1)   levels = 1;
+    if (launches < 1) launches = 1;
+    if (levels > maxLevels)   levels = maxLevels;
+    if (launches > maxLevels) launches = maxLevels;
+
+    const int* const count  = buffers->h_lvlState;
+    const int* const cursor = buffers->h_lvlState + NB_LVL_N;
+
+    buffers->flatValid = 0;
+    buffers->mortonCleared = 0;
+    if (nbCUDAMortonRun(buffers, nbody, nNode, levels, launches) != NBODY_CUDA_SUCCESS)
         return NBODY_CUDA_ERROR;
+    if ((levels < maxLevels || launches < maxLevels) && count[cursor[launches]] != 0)
+    {
+        /* Cells left to split: more levels or launches than expected. */
+        levels = launches = maxLevels;
+        if (nbCUDAMortonRun(buffers, nbody, nNode, levels, launches) != NBODY_CUDA_SUCCESS)
+            return NBODY_CUDA_ERROR;
     }
-    if ((err = cudaStreamSynchronize(buffers->mortonStream)) != cudaSuccess) {
-        fprintf(stderr, NBODY_GPU_TAG " morton stream sync: %s\n", cudaGetErrorString(err));
-        return NBODY_CUDA_ERROR;
+
+    /* What this tree used; the next step gets a little more. */
+    {
+        int usedLevels = 0, usedLaunches = 0;
+        while (usedLevels < maxLevels && count[usedLevels] != 0) ++usedLevels;
+        for (int j = 0; j < launches; ++j)
+            if (cursor[j + 1] > cursor[j]) ++usedLaunches;
+        buffers->mortonLevels   = (usedLevels + 2 < maxLevels)   ? usedLevels + 2   : maxLevels;
+        buffers->mortonLaunches = (usedLaunches + 1 < maxLevels) ? usedLaunches + 1 : maxLevels;
     }
     buffers->sortedIdxValid = 1;
-    if (doProfile) { syncNow(); clock_gettime(CLOCK_MONOTONIC, &t3); }
-    /* Phases 1-4 were captured; t2 == t3 is fine for the legacy
-     * profile output below. */
-    t2 = t3;
-
-    if (doProfile) {
-        syncNow();
-        clock_gettime(CLOCK_MONOTONIC, &t5);
-        long us_morton     = (t2.tv_sec - t0.tv_sec)*1000000L + (t2.tv_nsec - t0.tv_nsec)/1000L;
-        long us_sort       = (t3.tv_sec - t2.tv_sec)*1000000L + (t3.tv_nsec - t2.tv_nsec)/1000L;
-        long us_levels     = (t5.tv_sec - t3.tv_sec)*1000000L + (t5.tv_nsec - t3.tv_nsec)/1000L;
-        long us_total      = (t5.tv_sec - t0.tv_sec)*1000000L + (t5.tv_nsec - t0.tv_nsec)/1000L;
-        fprintf(stderr, "[morton-prof step%d] morton=%ldus sort=%ldus 21-levels=%ldus total=%ldus\n",
-                profileStepCount, us_morton, us_sort, us_levels, us_total);
-        profileStepCount++;
-    }
-
+    buffers->mortonCleared  = 1;
     return NBODY_CUDA_SUCCESS;
 }
 
@@ -2968,6 +3650,9 @@ extern "C" NBodyStatus_int nbCUDALaunchSummarizationClear(struct NBodyCUDABuffer
 {
     (void) nbody;
     if (!buffers || !buffers->d_treeStatus) return NBODY_CUDA_ERROR;
+    /* The Morton builder sets these markers itself for every cell it
+     * creates (nbMortonSplitCell). */
+    if (buffers->mortonCleared) return NBODY_CUDA_SUCCESS;
     const int block = NBODY_CUDA_BLOCK;
     const int grid  = buffers->numSMs > 0 ? buffers->numSMs : 1;
     NB_LAUNCH(nbCUDASummarizationClearKernel, grid, block, buffers->d_masses,
@@ -3142,6 +3827,8 @@ extern "C" __global__ void nbCUDASortSerialDFSKernel(const int* __restrict__ d_c
 }
 #endif /* !NBODY_CUDA_DRIVER_API (device code) */
 
+static int nbCUDAWillUseFlatWalk(const struct NBodyCUDABuffers* buffers);
+
 extern "C" NBodyStatus_int nbCUDALaunchSort(struct NBodyCUDABuffers* buffers,
                                             int nbody,
                                             int nNode)
@@ -3170,6 +3857,9 @@ extern "C" NBodyStatus_int nbCUDALaunchSort(struct NBodyCUDABuffers* buffers,
         const char* env = getenv("NBODY_FORCE_ORDER");
         useIdentity = (env && strcmp(env, "identity") == 0) ? 1 : 0;
     }
+    /* The flat walk takes the Morton order straight from d_sortedIdx. */
+    if (nbCUDAWillUseFlatWalk(buffers))
+        return NBODY_CUDA_SUCCESS;
     if (!useIdentity && buffers->sortedIdxValid && buffers->d_sortedIdx)
     {
         NB_LAUNCH(nbCUDASortCopyKernel, grid, block, buffers->d_sort,
@@ -3480,17 +4170,11 @@ extern "C" NBodyStatus_int nbCUDALaunchBuildTree(struct NBodyCUDABuffers* buffer
      * NBODY_BUILDTREE_MORTON=0 for debugging only. Morton is required
      * for opt #8 elaborate (pinned + async D->H of bodies for
      * bestLikelihood eval) to remain deterministic. */
-    {
-        static int useMortonCached = -1;
-        if (useMortonCached < 0) {
-            const char* env = getenv("NBODY_BUILDTREE_MORTON");
-            useMortonCached = (env && env[0] == '0') ? 0 : 1;
-        }
-        if (useMortonCached) {
-            return nbCUDABuildTreeMorton(buffers, nbody, nNode);
-        }
-    }
+    if (nbCUDAUseMortonBuild())
+        return nbCUDABuildTreeMorton(buffers, nbody, nNode);
     buffers->sortedIdxValid = 0;   /* legacy builder: no Morton order */
+    buffers->flatValid = 0;
+    buffers->mortonCleared = 0;
 
     const int block = NBODY_CUDA_BLOCK;
     /* OpenCL ws->blocks[2] = 2 * maxCompUnits; mirror that here. */
@@ -3557,6 +4241,7 @@ extern "C" __global__ void nbCUDASummarizationKernel(double* __restrict__ d_posX
     if (k < bottom) k += inc;
 
     int missing = 0;
+    int stalled = 0;      /* consecutive polls that found a child not ready */
     /* Per-cell accumulators; persist across the missing-child poll loop. */
     double cm = 0.0, px = 0.0, py = 0.0, pz = 0.0;
     int    cnt = 0;
@@ -3659,6 +4344,12 @@ extern "C" __global__ void nbCUDASummarizationKernel(double* __restrict__ d_posX
                 }
                 while ((m >= 0.0) && (missing != 0));
             }
+            if (missing != 0 && ++stalled > NB_SPIN_LIMIT)
+            {
+                d_treeStatus->errorCode = NB_ERR_SUMM_STALLED;
+                d_treeStatus->assertionLine = NB_ERR_SUMM_STALLED;
+                break;
+            }
 
             if (missing == 0)
             {
@@ -3743,11 +4434,47 @@ extern "C" __global__ void nbCUDASummarizationKernel(double* __restrict__ d_posX
                 d_masses[k] = cm;
 
                 k += inc;  /* Move on to next cell */
+                stalled = 0;
             }
         }
     }
 }
 #endif /* !NBODY_CUDA_DRIVER_API (device code) */
+
+#ifndef NBODY_CUDA_DRIVER_API
+extern "C" __global__ void nbCUDASummQuadKernel(double* __restrict__ d_posX,
+                                     double* __restrict__ d_posY,
+                                     double* __restrict__ d_posZ,
+                                     double* __restrict__ d_masses,
+                                     int*    __restrict__ d_count,
+                                     int*    __restrict__ d_child,
+                                     double* __restrict__ d_critRadii,
+                                     double* __restrict__ d_quadXX,
+                                     double* __restrict__ d_quadXY,
+                                     double* __restrict__ d_quadXZ,
+                                     double* __restrict__ d_quadYY,
+                                     double* __restrict__ d_quadYZ,
+                                     double* __restrict__ d_quadZZ,
+                                     struct NBodyCUDATreeStatus* d_treeStatus,
+                                     int nbody,
+                                     int nNode,
+                                     double theta);
+#endif
+
+/* Quadrupole runs do the summarization and the moments in one launch
+ * (nbCUDASummQuadKernel); nbCUDALaunchQuadMoments then has nothing left
+ * to do. NBODY_SUMM_QUAD=separate keeps the two launches (developer
+ * switch). */
+static int nbCUDAFuseSummQuad(const struct NBodyCUDABuffers* buffers)
+{
+    static int fuse = -1;
+    if (fuse < 0)
+    {
+        const char* e = getenv("NBODY_SUMM_QUAD");
+        fuse = (e && strcmp(e, "separate") == 0) ? 0 : 1;
+    }
+    return fuse && buffers->useQuad && buffers->d_quadXX;
+}
 
 extern "C" NBodyStatus_int nbCUDALaunchSummarization(struct NBodyCUDABuffers* buffers,
                                                      int nbody,
@@ -3757,11 +4484,37 @@ extern "C" NBodyStatus_int nbCUDALaunchSummarization(struct NBodyCUDABuffers* bu
     if (nbody != buffers->nbody) return NBODY_CUDA_ERROR;
 
     const int block = NBODY_CUDA_BLOCK;
-    int grid = 2 * (buffers->numSMs > 0 ? buffers->numSMs : 1);
-    if (grid < 1) grid = 1;
+    const int grid = nbCUDASpinGrid(buffers, nNode);
 
     /* TODO: thread theta through from NBodyCtx */
     const double theta = 1.0;
+
+    if (nbCUDAFuseSummQuad(buffers))
+    {
+        NB_LAUNCH(nbCUDASummQuadKernel, grid, block, buffers->d_posX,
+                                              buffers->d_posY,
+                                              buffers->d_posZ,
+                                              buffers->d_masses,
+                                              buffers->d_count,
+                                              buffers->d_child,
+                                              buffers->d_critRadii,
+                                              buffers->d_quadXX,
+                                              buffers->d_quadXY,
+                                              buffers->d_quadXZ,
+                                              buffers->d_quadYY,
+                                              buffers->d_quadYZ,
+                                              buffers->d_quadZZ,
+                                              buffers->d_treeStatus,
+                                              nbody,
+                                              nNode,
+                                              theta);
+        cudaError_t fe = cudaGetLastError();
+        if (fe != cudaSuccess) {
+            fprintf(stderr, NBODY_GPU_TAG " summarization + quadMoments launch: %s\n", cudaGetErrorString(fe));
+            return NBODY_CUDA_ERROR;
+        }
+        return NBODY_CUDA_SUCCESS;
+    }
 
     NB_LAUNCH(nbCUDASummarizationKernel, grid, block, buffers->d_posX,
                                                buffers->d_posY,
@@ -3865,6 +4618,7 @@ extern "C" __global__ void nbCUDAQuadMomentsKernel(double* __restrict__ d_posX,
     }
 
     int missing = 0;
+    int stalled = 0;      /* consecutive polls that found a child not ready */
     /* Accumulators persist across the missing-child poll loop. */
     double kqxx = 0.0, kqxy = 0.0, kqxz = 0.0;
     double kqyy = 0.0, kqyz = 0.0;
@@ -3979,6 +4733,12 @@ extern "C" __global__ void nbCUDAQuadMomentsKernel(double* __restrict__ d_posX,
                 }
                 while ((!isnan(qChxx)) && (missing != 0));
             }
+            if (missing != 0 && ++stalled > NB_SPIN_LIMIT)
+            {
+                d_treeStatus->errorCode = NB_ERR_QUAD_STALLED;
+                d_treeStatus->assertionLine = NB_ERR_QUAD_STALLED;
+                break;
+            }
 
             /* Final aggregation in fixed octant 0..qc_n-1 order
              * (deterministic across runs). */
@@ -4028,6 +4788,364 @@ extern "C" __global__ void nbCUDAQuadMomentsKernel(double* __restrict__ d_posX,
                 __threadfence();
 
                 k += inc;
+                stalled = 0;
+            }
+        }
+    }
+}
+
+/* ----- summarization and quadrupole moments in one launch -----
+ *
+ * nbCUDASummarizationKernel and nbCUDAQuadMomentsKernel are both chains
+ * of waits, a tree level at a time from the leaves up: a cell needs its
+ * child cells' masses and centres for the first, their moments for the
+ * second. Neither does much work; what they cost is one wait per level
+ * (0.19 + 0.32 ms per step on an A100, the same at a quarter of its
+ * SMs). Here one thread does both for its cell, the second as soon as
+ * the first is done, so the two chains run through the tree at the same
+ * time instead of one after the other.
+ *
+ * Every cell goes through exactly the arithmetic of the two kernels:
+ *  - stage 0 is nbCUDASummarizationKernel's body, unchanged;
+ *  - stage 1 is nbCUDAQuadMomentsKernel's, with the children's masses
+ *    and centres taken from stage 0 (the values that kernel would load
+ *    again: a child's centre and mass are written once, before its mass
+ *    is published, and stage 0 read them after seeing that mass) and
+ *    this cell's centre from stage 0 (the value it stored).
+ * A cell's moments are published after its mass, both behind a
+ * __threadfence(), and a parent starts stage 1 only after all its
+ * children's masses, so seeing a child's XX moment still means that
+ * everything of that child is visible.
+ *
+ * The threads wait for the same child cells as before, so the grid rule
+ * of nbCUDASpinGrid holds unchanged. */
+extern "C" __global__ void nbCUDASummQuadKernel(double* __restrict__ d_posX,
+                                     double* __restrict__ d_posY,
+                                     double* __restrict__ d_posZ,
+                                     double* __restrict__ d_masses,
+                                     int*    __restrict__ d_count,
+                                     int*    __restrict__ d_child,
+                                     double* __restrict__ d_critRadii,
+                                     double* __restrict__ d_quadXX,
+                                     double* __restrict__ d_quadXY,
+                                     double* __restrict__ d_quadXZ,
+                                     double* __restrict__ d_quadYY,
+                                     double* __restrict__ d_quadYZ,
+                                     double* __restrict__ d_quadZZ,
+                                     struct NBodyCUDATreeStatus* d_treeStatus,
+                                     int nbody,
+                                     int nNode,
+                                     double theta)
+{
+    __shared__ int bottom;
+    __shared__ volatile int child[NBODY_CUDA_NSUB * NBODY_CUDA_BLOCK];
+    __shared__ double rootSize;
+    __shared__ int maxDepth;
+
+    if (threadIdx.x == 0)
+    {
+        rootSize = d_treeStatus->radius;
+        bottom = d_treeStatus->bottom;
+        maxDepth = d_treeStatus->maxDepth;
+    }
+    __threadfence();
+    __syncthreads();
+
+    const int inc = blockDim.x * gridDim.x;
+    int k = (bottom & (-NBODY_GPU_WARPSIZE)) + (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (k < bottom) k += inc;
+
+    /* As nbCUDAQuadMomentsKernel: no moments for a tree deeper than the
+     * cap (the summarization still runs). */
+    const bool doQuad = !(maxDepth > NBODY_CUDA_MAXDEPTH + 1);
+    if (!doQuad)
+        d_treeStatus->errorCode = maxDepth;
+
+    int stage = 0;        /* 0: mass and centre of cell k; 1: its moments */
+    int missing = 0;      /* children the current stage still waits for */
+    int stalled = 0;      /* consecutive polls that found a child not ready */
+    double cm = 0.0, px = 0.0, py = 0.0, pz = 0.0;
+    int    cnt = 0;
+    /* Children of cell k in compacted octant order (see
+     * nbCUDASummarizationKernel), and the child cells' moments. */
+    int    cell_chld[NBODY_CUDA_NSUB];
+    double cell_m[NBODY_CUDA_NSUB];
+    double cell_x[NBODY_CUDA_NSUB];
+    double cell_y[NBODY_CUDA_NSUB];
+    double cell_z[NBODY_CUDA_NSUB];
+    double qc_qxx[NBODY_CUDA_NSUB], qc_qxy[NBODY_CUDA_NSUB], qc_qxz[NBODY_CUDA_NSUB];
+    double qc_qyy[NBODY_CUDA_NSUB], qc_qyz[NBODY_CUDA_NSUB], qc_qzz[NBODY_CUDA_NSUB];
+    int    cell_n = 0;
+
+    while (k <= nNode)
+    {
+        if (stage == 0)
+        {
+            double m = 0.0;
+            int    ch;
+
+            if (missing == 0)
+            {
+                /* Fresh cell: zero accumulators and scan all 8 children. */
+                cm = 0.0;
+                px = 0.0;
+                py = 0.0;
+                pz = 0.0;
+                cnt = 0;
+                int j = 0;
+
+                #pragma unroll
+                for (int i = 0; i < NBODY_CUDA_NSUB; ++i)
+                {
+                    ch = d_child[NBODY_CUDA_NSUB * k + i];
+                    if (ch >= 0)
+                    {
+                        if (i != j)
+                        {
+                            d_child[NBODY_CUDA_NSUB * k + i] = -1;
+                            d_child[NBODY_CUDA_NSUB * k + j] = ch;
+                        }
+
+                        cell_chld[j] = ch;
+                        m = NBODY_SYNC_LOADD(d_masses, ch);
+                        if (m < 0.0)
+                        {
+                            child[NBODY_CUDA_BLOCK * missing + threadIdx.x] = ch;
+                            ++missing;
+                            cell_m[j] = -1.0;  /* sentinel: fill in poll */
+                        }
+                        else
+                        {
+                            if (ch >= nbody) cnt += NBODY_SYNC_LOADI(d_count, ch) - 1;
+                            cell_m[j] = m;
+                            cell_x[j] = NBODY_SYNC_LOADD(d_posX, ch);
+                            cell_y[j] = NBODY_SYNC_LOADD(d_posY, ch);
+                            cell_z[j] = NBODY_SYNC_LOADD(d_posZ, ch);
+                        }
+                        ++j;
+                    }
+                }
+                cell_n = j;
+                __threadfence();
+                __threadfence_block();
+                cnt += j;
+            }
+
+            if (missing != 0)
+            {
+                do
+                {
+                    ch = child[NBODY_CUDA_BLOCK * (missing - 1) + threadIdx.x];
+                    m = *(volatile double*) &d_masses[ch];
+                    if (m >= 0.0)
+                    {
+                        --missing;
+                        if (ch >= nbody) cnt += NBODY_SYNC_LOADI(d_count, ch) - 1;
+                        for (int s = 0; s < cell_n; ++s)
+                        {
+                            if (cell_chld[s] == ch && cell_m[s] < 0.0)
+                            {
+                                cell_m[s] = m;
+                                cell_x[s] = *(volatile double*) &d_posX[ch];
+                                cell_y[s] = *(volatile double*) &d_posY[ch];
+                                cell_z[s] = *(volatile double*) &d_posZ[ch];
+                                break;
+                            }
+                        }
+                    }
+                }
+                while ((m >= 0.0) && (missing != 0));
+            }
+            if (missing != 0 && ++stalled > NB_SPIN_LIMIT)
+            {
+                d_treeStatus->errorCode = NB_ERR_SUMM_STALLED;
+                d_treeStatus->assertionLine = NB_ERR_SUMM_STALLED;
+                break;
+            }
+
+            if (missing == 0)
+            {
+                /* Aggregation and finalization: nbCUDASummarizationKernel. */
+                cm = 0.0;
+                px = 0.0;
+                py = 0.0;
+                pz = 0.0;
+                #pragma unroll
+                for (int s = 0; s < NBODY_CUDA_NSUB; ++s)
+                {
+                    if (s >= cell_n) break;
+                    cm += cell_m[s];
+                    px += cell_m[s] * cell_x[s];
+                    py += cell_m[s] * cell_y[s];
+                    pz += cell_m[s] * cell_z[s];
+                }
+
+                d_count[k] = cnt;
+                double cx = d_posX[k];  /* geometric centre saved by buildTree */
+                double cy = d_posY[k];
+                double cz = d_posZ[k];
+
+                double psize = d_critRadii[k];
+
+                px /= cm;
+                py /= cm;
+                pz /= cm;
+
+                double rc2;
+                if (theta == 0.0)
+                {
+                    double twoR = 2.0 * rootSize;
+                    rc2 = twoR * twoR;
+                }
+                else
+                {
+                    double dx = px - cx;
+                    double dy = py - cy;
+                    double dz = pz - cz;
+                    double dr = sqrt(dx*dx + dy*dy + dz*dz);
+                    double rc = (psize / theta) + dr;
+                    rc2 = rc * rc;
+                }
+
+                bool xTest = (px < cx - psize) || (px > cx + psize);
+                bool yTest = (py < cy - psize) || (py > cy + psize);
+                bool zTest = (pz < cz - psize) || (pz > cz + psize);
+                if (xTest || yTest || zTest)
+                {
+                    d_treeStatus->errorCode = 2; /* NBODY_KERNEL_TREE_STRUCTURE_ERROR */
+                }
+
+                d_posX[k] = px;
+                d_posY[k] = py;
+                d_posZ[k] = pz;
+
+                d_critRadii[k] = rc2;
+
+                /* "moments not computed yet", until stage 1 publishes them */
+                d_quadXX[k] = NB_DEV_NAN();
+
+                __threadfence();  /* Make data visible before publishing the mass. */
+                d_masses[k] = cm;
+
+                stalled = 0;
+                if (!doQuad)
+                {
+                    k += inc;
+                }
+                else
+                {
+                    /* Stage 1 for the same cell: take the moments of the
+                     * child cells that have them, list the others. */
+                    stage = 1;
+                    #pragma unroll
+                    for (int s = 0; s < NBODY_CUDA_NSUB; ++s)
+                    {
+                        if (s >= cell_n) break;
+                        const int c = cell_chld[s];
+                        qc_qxx[s] = NB_DEV_NAN();     /* a body, or a cell not ready */
+                        if (c >= nbody)
+                        {
+                            const double q = NBODY_SYNC_LOADD(d_quadXX, c);
+                            if (!isnan(q))
+                            {
+                                qc_qxx[s] = q;
+                                qc_qxy[s] = NBODY_SYNC_LOADD(d_quadXY, c);
+                                qc_qxz[s] = NBODY_SYNC_LOADD(d_quadXZ, c);
+                                qc_qyy[s] = NBODY_SYNC_LOADD(d_quadYY, c);
+                                qc_qyz[s] = NBODY_SYNC_LOADD(d_quadYZ, c);
+                                qc_qzz[s] = NBODY_SYNC_LOADD(d_quadZZ, c);
+                            }
+                            else
+                            {
+                                child[NBODY_CUDA_BLOCK * missing + threadIdx.x] = c;
+                                ++missing;
+                            }
+                        }
+                    }
+                    __threadfence();
+                    __threadfence_block();
+                }
+            }
+        }
+
+        if (stage == 1)
+        {
+            double qChxx = 0.0;
+            if (missing != 0)
+            {
+                do
+                {
+                    const int ch = child[NBODY_CUDA_BLOCK * (missing - 1) + threadIdx.x];
+                    qChxx = *(volatile double*) &d_quadXX[ch];
+                    if (!isnan(qChxx))
+                    {
+                        --missing;
+                        for (int s = 0; s < cell_n; ++s)
+                        {
+                            if (cell_chld[s] == ch && isnan(qc_qxx[s]))
+                            {
+                                qc_qxx[s] = qChxx;
+                                qc_qxy[s] = *(volatile double*) &d_quadXY[ch];
+                                qc_qxz[s] = *(volatile double*) &d_quadXZ[ch];
+                                qc_qyy[s] = *(volatile double*) &d_quadYY[ch];
+                                qc_qyz[s] = *(volatile double*) &d_quadYZ[ch];
+                                qc_qzz[s] = *(volatile double*) &d_quadZZ[ch];
+                                break;
+                            }
+                        }
+                    }
+                }
+                while ((!isnan(qChxx)) && (missing != 0));
+            }
+            if (missing != 0 && ++stalled > NB_SPIN_LIMIT)
+            {
+                d_treeStatus->errorCode = NB_ERR_QUAD_STALLED;
+                d_treeStatus->assertionLine = NB_ERR_QUAD_STALLED;
+                break;
+            }
+
+            if (missing == 0)
+            {
+                /* Aggregation in compacted octant order and publication:
+                 * nbCUDAQuadMomentsKernel. */
+                double kqxx = 0.0, kqxy = 0.0, kqxz = 0.0;
+                double kqyy = 0.0, kqyz = 0.0;
+                double kqzz = 0.0;
+                for (int s = 0; s < cell_n; ++s)
+                {
+                    double quadxx = 0.0, quadxy = 0.0, quadxz = 0.0;
+                    double quadyy = 0.0, quadyz = 0.0;
+                    double quadzz = 0.0;
+                    quadCalc(&quadxx, &quadxy, &quadxz,
+                             &quadyy, &quadyz, &quadzz,
+                             cell_x[s], cell_y[s], cell_z[s], cell_m[s],
+                             px, py, pz);
+                    if (cell_chld[s] >= nbody)
+                    {
+                        incAddQuadMatrix(&quadxx, &quadxy, &quadxz,
+                                         &quadyy, &quadyz, &quadzz,
+                                         qc_qxx[s], qc_qxy[s], qc_qxz[s],
+                                         qc_qyy[s], qc_qyz[s], qc_qzz[s]);
+                    }
+                    incAddQuadMatrix(&kqxx, &kqxy, &kqxz,
+                                     &kqyy, &kqyz, &kqzz,
+                                     quadxx, quadxy, quadxz,
+                                     quadyy, quadyz, quadzz);
+                }
+
+                d_quadXY[k] = kqxy;
+                d_quadXZ[k] = kqxz;
+                d_quadYY[k] = kqyy;
+                d_quadYZ[k] = kqyz;
+                d_quadZZ[k] = kqzz;
+
+                __threadfence();
+                d_quadXX[k] = kqxx;
+                __threadfence();
+
+                k += inc;
+                stalled = 0;
+                stage = 0;
             }
         }
     }
@@ -4039,9 +5157,11 @@ extern "C" NBodyStatus_int nbCUDALaunchQuadMoments(struct NBodyCUDABuffers* buff
 {
     if (!buffers || !buffers->d_treeStatus || !buffers->d_quadXX) return NBODY_CUDA_ERROR;
 
+    /* nbCUDALaunchSummarization already computed the moments. */
+    if (nbCUDAFuseSummQuad(buffers)) return NBODY_CUDA_SUCCESS;
+
     const int block = NBODY_CUDA_BLOCK;
-    int grid = 2 * (buffers->numSMs > 0 ? buffers->numSMs : 1);
-    if (grid < 1) grid = 1;
+    const int grid = nbCUDASpinGrid(buffers, nNode);
 
     NB_LAUNCH(nbCUDAQuadMomentsKernel, grid, block, buffers->d_posX,
                                              buffers->d_posY,
@@ -4137,10 +5257,17 @@ extern "C" __global__ void nbCUDACellPackKernel(
 }
 #endif /* !NBODY_CUDA_DRIVER_API (device code) */
 
+static NBodyStatus_int nbCUDALaunchFlatPack(struct NBodyCUDABuffers* buffers, int nNode, int useQuad);
+
 extern "C" NBodyStatus_int nbCUDALaunchCellPack(struct NBodyCUDABuffers* buffers,
                                                 int nNode)
 {
     if (!buffers || !buffers->d_cellPacked) return NBODY_CUDA_ERROR;
+    buffers->flatValid = 0;
+    if (nbCUDAWillUseFlatWalk(buffers))
+    {
+        return nbCUDALaunchFlatPack(buffers, nNode, 1);
+    }
     /* useQuad-off path: d_quad** may be NULL. Detect and zero
      * the quad slots from the kernel by skipping them; for now
      * we require useQuad. (forceTree's useQuad branch handles
@@ -4694,7 +5821,599 @@ void nbCUDAForceTreeKernel(
         k += stride;
     }
 }
+
+/* ----- Flat-tree force walk -----
+ *
+ * The union walk above moves a whole warp through the tree together: one
+ * shared stack, every node any lane needs is visited by all lanes. Here
+ * every body walks its own tree, with no stack, over the depth-first
+ * node array:
+ *
+ *   node accepted (body, or cell far enough away)  -> idx = node.next
+ *   cell opened                                    -> idx = idx + 2
+ *
+ * A node visit is one 64-byte load and one compare, and a body only
+ * visits its own nodes. Accepted nodes go to a short per-thread list in
+ * shared memory, which is evaluated whenever it fills, so the FP64
+ * sqrt/divides run with every lane busy. Each body still adds exactly
+ * its own interactions in tree order, with the arithmetic of
+ * nbFtEvalList, so the result is bit-identical to the union walk.
+ *
+ * Depth-first index of a node, with the bodies in Morton order (rank r),
+ * lo/hi = the sorted-body range a cell covers, P = number of ancestors of
+ * a cell that start at the same body, S[r] = number of cells starting at
+ * body r, and T = exclusive prefix sum of (2 S + present), a cell taking
+ * two slots (NBFlatNode):
+ *
+ *   cell:  T[lo] + 2 P          next = T[hi]
+ *   body:  T[r] + 2 S[r]        next = index + 1
+ *
+ * (everything that starts before a node precedes it; cells starting at
+ * the same body are nested and come shallowest first; a subtree ends
+ * where the first node starting at hi begins.) */
+
+extern "C" __global__ void nbCUDAFlatScanKernel(const int* __restrict__ d_flatS,
+                                                const int* __restrict__ d_flatPresent,
+                                                int* __restrict__ d_flatT,
+                                                int* __restrict__ d_blockSum,
+                                                int nbody, int pass)
+{
+    /* T = exclusive prefix sum of v[r] = 2 S[r] + present[r], a body per
+     * thread, in two launches:
+     *   pass 0: d_blockSum[b] = sum of v over block b;
+     *   pass 1: T[r] = (sum of the earlier blocks' sums) + (sum of v over
+     *           the earlier threads of the block).
+     * Within a block the sums go by groups of 32 threads first, so a
+     * thread adds at most 7 group sums and 31 values. (The earlier single
+     * block of 1024 threads, 40 bodies per thread, took 0.16 ms per step
+     * on an A100: all of its loads came from one SM.) Integer sums: the
+     * order of the additions does not matter. */
+    __shared__ int part[NB_SCAN_THREADS];
+    __shared__ int grp[NB_SCAN_THREADS / 32];
+    __shared__ int opart[NB_SCAN_THREADS];
+    __shared__ int ogrp[NB_SCAN_THREADS / 32];
+    const int nthr = (int) blockDim.x;
+    const int tid  = (int) threadIdx.x;
+    const int blk  = (int) blockIdx.x;
+    const int r    = blk * nthr + tid;
+    const int v    = (r < nbody) ? 2 * d_flatS[r] + d_flatPresent[r] : 0;
+
+    part[tid] = v;
+    if (pass == 1)
+    {
+        /* this thread's share of the earlier blocks' sums */
+        int o = 0;
+        for (int j = tid; j < blk; j += nthr) o += d_blockSum[j];
+        opart[tid] = o;
+    }
+    __syncthreads();
+
+    if ((tid & 31) == 0)
+    {
+        int g = 0;
+        for (int j = tid; j < tid + 32 && j < nthr; ++j) g += part[j];
+        grp[tid >> 5] = g;
+        if (pass == 1)
+        {
+            int og = 0;
+            for (int j = tid; j < tid + 32 && j < nthr; ++j) og += opart[j];
+            ogrp[tid >> 5] = og;
+        }
+    }
+    __syncthreads();
+
+    const int ngrp = (nthr + 31) >> 5;
+    if (pass == 0)
+    {
+        if (tid == 0)
+        {
+            int t = 0;
+            for (int j = 0; j < ngrp; ++j) t += grp[j];
+            d_blockSum[blk] = t;
+        }
+        return;
+    }
+
+    if (r >= nbody) return;
+    int run = 0;
+    for (int j = 0; j < ngrp; ++j) run += ogrp[j];
+    for (int j = 0; j < (tid >> 5); ++j) run += grp[j];
+    for (int j = tid & ~31; j < tid; ++j) run += part[j];
+    d_flatT[r] = run;
+    if (r == nbody - 1)
+    {
+        d_flatT[nbody] = run + v;    /* total node count */
+        d_flatT[nbody + 1] = 0;      /* integer walk test usable until the pack kernel says otherwise */
+    }
+}
+
+/* ----- Integer / single-precision walk test -----
+ *
+ * The walk's test for a node is  drSq >= rc2  with drSq the FP64 squared
+ * distance to the body, 8 FP64 operations per visit. Almost always the
+ * node is nowhere near its opening radius, and a much coarser distance
+ * settles the test. Positions are mapped to integers,
+ *
+ *     I(x) = floor(x * scale),   scale = NB_FW_SCALE(root cell edge),
+ *
+ * so the integers lie inside (-2^30, 2^30). For a body p and a node q
+ * let Di be the length of the integer difference vector and D the true
+ * distance times scale. Each integer is within 1 + 2^-23 of x * scale
+ * (the product is rounded once, then floored), so each component of the
+ * integer difference is within 1 + 2^-22 of the true scaled component,
+ * and |Di - D| < sqrt(3) (1 + 2^-22) < 1.7321.
+ *
+ * The walk computes r2 = Di^2 in single precision: three int-to-float
+ * conversions, three squares, two additions, each rounded to within
+ * 2^-24 relative, so r2 = Di^2 (1 + e), |e| < 2^-21. With Rc = sqrt(rc2)
+ * * scale, the node stores
+ *
+ *     tHi >= (Rc + 3)^2 (1 + 2^-20)       tLo <= (Rc - 3)^2 (1 - 2^-20)
+ *
+ * (computed with a 2^-19 margin in FP64, which covers the rounding to
+ * float). Then
+ *
+ *     r2 >= tHi  =>  Di > Rc + 3  =>  D > Rc + 1.26
+ *     r2 <  tLo  =>  Di < Rc - 3  =>  D < Rc - 1.26
+ *
+ * i.e. the true distance differs from the opening radius by more than
+ * 1.26 / Rc relative, at least 2^-40 because Rc < NB_FW_RC_MAX = 2^40,
+ * while the FP64 drSq is within 2^-50 relative of the true squared
+ * distance. So in both cases the FP64 test gives the same answer, and
+ * anything in between runs the FP64 test itself. Results are therefore
+ * bit-identical; only the cost of a visit changes.
+ *
+ * Special cases: a body has tHi = 0 (always accepted, as the FP64 test
+ * does for a body); a cell whose Rc is 2^40 units or more is always
+ * inside (every distance is below 2^32 units) and gets tLo = tHi =
+ * NB_FW_NEVER; a negative or NaN rc2 gets bounds that never decide.
+ * Whenever a position does not map into (-2^30, 2^30) (out of the root
+ * cell, infinite, NaN) or the root cell edge is outside [1e-100, 1e100]
+ * (so that no square can overflow or lose its precision to underflow),
+ * the integer test is switched off: for the whole step by the pack
+ * kernel if it is a node, for the one body by the walk. */
+
+/* I(x); clears *ok when x does not map into (-2^30, 2^30). */
+static __device__ __forceinline__ int nbFlatWalkCoord(double x, double scale, bool* ok)
+{
+    const double u = x * scale;
+    if (!(fabs(u) < NB_FW_LIMIT))
+    {
+        *ok = false;
+        return 0;
+    }
+    return (int) floor(u);
+}
+
+static __device__ __forceinline__ bool nbFlatWalkEdgeOk(double edge)
+{
+    return (edge > 1.0e-100) && (edge < 1.0e100);
+}
+
+static __device__ __forceinline__ void nbFlatWalkBounds(double rc2, double scale, float* tLo, float* tHi)
+{
+    const double rc = sqrt(rc2) * scale;
+    if (rc >= NB_FW_RC_MAX)
+    {
+        *tLo = NB_FW_NEVER;         /* r2 < tLo always: open */
+        *tHi = NB_FW_NEVER;
+    }
+    else if (rc >= 0.0)
+    {
+        const double margin = 1.0 / 524288.0;       /* 2^-19 */
+        const double hi = (rc + 3.0) * (rc + 3.0) * (1.0 + margin);
+        const double lo = (rc > 3.0) ? (rc - 3.0) * (rc - 3.0) * (1.0 - margin) : 0.0;
+        *tLo = (float) lo;
+        *tHi = (float) hi;
+    }
+    else                            /* NaN: rc2 negative or NaN */
+    {
+        *tLo = 0.0f;                /* never decides: FP64 test */
+        *tHi = NB_FW_NEVER;
+    }
+}
+
+extern "C" __global__ void nbCUDAFlatPackKernel(
+    const double* __restrict__ d_posX,
+    const double* __restrict__ d_posY,
+    const double* __restrict__ d_posZ,
+    const double* __restrict__ d_masses,
+    const double* __restrict__ d_critRadii,
+    const double* __restrict__ d_quadXX,
+    const double* __restrict__ d_quadXY,
+    const double* __restrict__ d_quadXZ,
+    const double* __restrict__ d_quadYY,
+    const double* __restrict__ d_quadYZ,
+    const double* __restrict__ d_quadZZ,
+    const int* __restrict__ d_sortedIdx,
+    const int* __restrict__ d_eps2idx,
+    const int* __restrict__ d_flatLo,
+    const int* __restrict__ d_flatHi,
+    const int* __restrict__ d_flatP,
+    const int* __restrict__ d_flatS,
+    const int* __restrict__ d_flatPresent,
+    const int* __restrict__ d_flatT,
+    struct NBFlatNode* __restrict__ d_flatNodes,
+    struct NBFlatWalk* __restrict__ d_flatWalk,
+    int* d_walkOff,                 /* &d_flatT[nbody + 1] */
+    const struct NBodyCUDATreeStatus* __restrict__ d_treeStatus,
+    int nNode,
+    int nbody,
+    int useQuad)
+{
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k > nNode) return;
+
+    const double edge  = d_treeStatus->radius;
+    const double scale = NB_FW_SCALE(edge);
+    bool walkOk = nbFlatWalkEdgeOk(edge);
+
+    if (k < nbody)
+    {
+        /* k is a sorted rank: the body, if the tree holds it (a body
+         * dropped at the depth cap is in no cell and must not be walked). */
+        if (d_flatPresent[k])
+        {
+            const int i = d_sortedIdx[k];
+            const int f = d_flatT[k] + 2 * d_flatS[k];
+            struct NBFlatNode nd;
+            nd.x = d_posX[i];
+            nd.y = d_posY[i];
+            nd.z = d_posZ[i];
+            nd.mass = d_masses[i];
+            nd.rc2 = 0.0;
+            nd.next = f + 1;
+            nd.body = i;
+            nd.eps2idx = d_eps2idx[i];
+            nd.pad0 = 0;
+            nd.pad1 = 0.0;
+            d_flatNodes[f] = nd;
+
+            struct NBFlatWalk w;
+            w.ix = nbFlatWalkCoord(nd.x, scale, &walkOk);
+            w.iy = nbFlatWalkCoord(nd.y, scale, &walkOk);
+            w.iz = nbFlatWalkCoord(nd.z, scale, &walkOk);
+            w.tLo = 0.0f;
+            w.tHi = 0.0f;           /* a body is always accepted */
+            w.next = nd.next;
+            w.body = nd.body;
+            w.pad = 0;
+            d_flatWalk[f] = w;
+            if (!walkOk) *d_walkOff = 1;
+        }
+    }
+    else if (k >= d_treeStatus->bottom)
+    {
+        /* k is a cell index. */
+        const int f = d_flatT[d_flatLo[k]] + 2 * d_flatP[k];
+        struct NBFlatNode nd;
+        nd.x = d_posX[k];
+        nd.y = d_posY[k];
+        nd.z = d_posZ[k];
+        nd.mass = d_masses[k];
+        nd.rc2 = d_critRadii[k];
+        nd.next = d_flatT[d_flatHi[k]];
+        nd.body = -1;
+        nd.eps2idx = -1;
+        nd.pad0 = 0;
+        nd.pad1 = 0.0;
+        if (useQuad)
+        {
+            const double q_xx = d_quadXX[k];
+            const double q_xy = d_quadXY[k];
+            const double q_xz = d_quadXZ[k];
+            const double q_yy = d_quadYY[k];
+            const double q_yz = d_quadYZ[k];
+            const double q_zz = d_quadZZ[k];
+            double* q = (double*) (d_flatNodes + f + 1);
+            q[0] = q_xx;
+            q[1] = q_xy;
+            q[2] = q_xz;
+            q[3] = q_yy;
+            q[4] = q_yz;
+            q[5] = q_zz;
+            /* pad0 = "quadrupole term applies": the walk's NaN test on
+             * the six moments, done once here instead of per interaction. */
+            nd.pad0 = !(isnan(q_xx) || isnan(q_xy) || isnan(q_xz)
+                     || isnan(q_yy) || isnan(q_yz) || isnan(q_zz));
+        }
+        d_flatNodes[f] = nd;
+
+        struct NBFlatWalk w;
+        w.ix = nbFlatWalkCoord(nd.x, scale, &walkOk);
+        w.iy = nbFlatWalkCoord(nd.y, scale, &walkOk);
+        w.iz = nbFlatWalkCoord(nd.z, scale, &walkOk);
+        nbFlatWalkBounds(nd.rc2, scale, &w.tLo, &w.tHi);
+        w.next = nd.next;
+        w.body = nd.body;
+        w.pad = 0;
+        d_flatWalk[f] = w;
+        if (!walkOk) *d_walkOff = 1;
+    }
+}
+
+extern "C" __global__
+void nbCUDAForceFlatKernel(
+    const double* __restrict__ d_posX,
+    const double* __restrict__ d_posY,
+    const double* __restrict__ d_posZ,
+    double* __restrict__ d_velX,
+    double* __restrict__ d_velY,
+    double* __restrict__ d_velZ,
+    double* __restrict__ d_accX,
+    double* __restrict__ d_accY,
+    double* __restrict__ d_accZ,
+    const int* __restrict__ d_sort,
+    const int* __restrict__ d_eps2idx,
+    const struct NBFlatNode* __restrict__ d_flatNodes,
+    const struct NBFlatWalk* __restrict__ d_flatWalk,
+    const int* __restrict__ d_flatT,
+    struct NBodyCUDATreeStatus* d_treeStatus,
+    int    nbody,
+    const double* __restrict__ d_eps2,
+    int    eps2Size,
+    double eps2Min,
+    double timestep,
+    int    useQuad,
+    int    updateVel,
+    double branch)
+{
+    /* The only shared memory of this kernel: see NB_FF_CAP. */
+    __shared__ int    s_list[NB_FF_BLOCK * NB_FF_CAP];
+
+    const int k = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (k >= nbody) return;
+
+    const int nNodes = d_flatT[nbody];
+    const int i  = d_sort[k];
+    const double px = d_posX[i];
+    const double py = d_posY[i];
+    const double pz = d_posZ[i];
+    const int    tp = d_eps2idx[i];
+
+    /* Integer walk test (see nbFlatWalkBounds): this body's integer
+     * position, and whether the test may be used for it. */
+    const double fwEdge  = d_treeStatus->radius;
+    const double fwScale = NB_FW_SCALE(fwEdge);
+    bool fwOk = (d_flatT[nbody + 1] == 0) && nbFlatWalkEdgeOk(fwEdge);
+    const int pix = nbFlatWalkCoord(px, fwScale, &fwOk);
+    const int piy = nbFlatWalkCoord(py, fwScale, &fwOk);
+    const int piz = nbFlatWalkCoord(pz, fwScale, &fwOk);
+    const bool fwOff = !fwOk;
+
+    /* This thread's list: entry e at myList[e * NB_FF_BLOCK] (threads
+     * interleaved, one bank per lane). */
+    int* const myList = s_list + threadIdx.x;
+
+    double ax = 0.0, ay = 0.0, az = 0.0;
+    bool skipSelf = false;
+
+    int idx = 0;
+    while (idx < nNodes)
+    {
+        /* Walk: collect up to NB_FF_CAP accepted nodes. */
+        int cnt = 0;
+        while (idx < nNodes && cnt < NB_FF_CAP)
+        {
+            /* Everything the visit needs is in one 32-byte record,
+             * loaded at once (no load waits on another). */
+            const struct NBFlatWalk* w = d_flatWalk + idx;
+            const int   wx  = w->ix;
+            const int   wy  = w->iy;
+            const int   wz  = w->iz;
+            const float tLo = w->tLo;
+            const float tHi = w->tHi;
+            const int   qn  = w->next;
+            const int   qb  = w->body;
+            const float fx = (float) (wx - pix);
+            const float fy = (float) (wy - piy);
+            const float fz = (float) (wz - piz);
+            const float r2 = fx*fx + fy*fy + fz*fz;
+
+            bool accept = (r2 >= tHi);
+            if (fwOff | !(accept | (r2 < tLo)))
+            {
+                /* Too close to the opening radius to call (or the
+                 * integer test is off): the FP64 test. */
+                const struct NBFlatNode* q = d_flatNodes + idx;
+                const double dx = q->x - px;
+                const double dy = q->y - py;
+                const double dz = q->z - pz;
+                const double rSq = dx*dx + dy*dy + dz*dz;
+                accept = (qb >= 0) | (rSq >= q->rc2);
+            }
+#ifdef NB_FW_SELFCHECK
+            else
+            {
+                /* Developer check: the FP64 test must agree whenever the
+                 * integer test decides (errorCode 5 if it ever does not). */
+                const struct NBFlatNode* q = d_flatNodes + idx;
+                const double dx = q->x - px;
+                const double dy = q->y - py;
+                const double dz = q->z - pz;
+                const double rSq = dx*dx + dy*dy + dz*dz;
+                if (accept != ((qb >= 0) | (rSq >= q->rc2)))
+                    d_treeStatus->errorCode = 5;
+            }
+#endif
+
+            if (accept)
+            {
+                /* The body itself contributes nothing (the CPU skips it;
+                 * the union walk added an exact +0.0); seeing it is the
+                 * tree-incest check. */
+                if (qb != i)
+                {
+                    myList[cnt * NB_FF_BLOCK] = idx;
+                    ++cnt;
+                }
+                else
+                {
+                    skipSelf = true;
+                }
+                if (qn <= idx)
+                {
+                    /* `next` must move forward; anything else would loop
+                     * here for ever. */
+                    d_treeStatus->errorCode = NB_ERR_WALK_ORDER;
+                    d_treeStatus->assertionLine = NB_ERR_WALK_ORDER;
+                    idx = nNodes;
+                    break;
+                }
+                idx = qn;
+            }
+            else
+            {
+                idx += 2;       /* open: first child follows the cell's two slots */
+            }
+        }
+
+        /* Evaluate, in list (= tree) order. Arithmetic: nbFtEvalList. */
+        for (int e = 0; e < cnt; ++e)
+        {
+            const int n = myList[e * NB_FF_BLOCK];
+            const struct NBFlatNode* q = d_flatNodes + n;
+            const double nm_loc = q->mass;
+            const double dx = q->x - px;
+            const double dy = q->y - py;
+            const double dz = q->z - pz;
+            double rSq = dx*dx + dy*dy + dz*dz;
+            const int qe = q->eps2idx;
+            const bool isBody = (q->body >= 0);
+
+            const double eps2 = isBody
+                              ? d_eps2[qe * eps2Size + tp]
+                              : eps2Min;
+            rSq += eps2;
+            const double r    = sqrt(rSq);
+            const double phii = nm_loc / r;
+            const double ai   = phii / rSq;
+
+            ax += ai * dx;
+            ay += ai * dy;
+            az += ai * dz;
+
+            /* pad0 is set for cells whose six moments are all non-NaN
+             * (and only when useQuad): see nbCUDAFlatPackKernel. */
+            if (q->pad0)
+            {
+                const double* qp = (const double*) (q + 1);
+                const double q_xx = qp[0];
+                const double q_xy = qp[1];
+                const double q_xz = qp[2];
+                const double q_yy = qp[3];
+                const double q_yz = qp[4];
+                const double q_zz = qp[5];
+                {
+                    const double dr5inv = 1.0 / (rSq * rSq * r);
+
+                    const double qdx = q_xx*dx + q_xy*dy + q_xz*dz;
+                    const double qdy = q_xy*dx + q_yy*dy + q_yz*dz;
+                    const double qdz = q_xz*dx + q_yz*dy + q_zz*dz;
+
+                    const double drQdr = qdx*dx + qdy*dy + qdz*dz;
+
+                    const double phiQuad = 2.5 * (dr5inv * drQdr) / rSq;
+
+                    ax += phiQuad * dx;
+                    ay += phiQuad * dy;
+                    az += phiQuad * dz;
+
+                    ax -= dr5inv * qdx;
+                    ay -= dr5inv * qdy;
+                    az -= dr5inv * qdz;
+                }
+            }
+        }
+    }
+
+    /* Writeback / leapfrog correction, as in nbCUDAForceTreeKernel. */
+    {
+        const double accX = d_accX[i];
+        const double accY = d_accY[i];
+        const double accZ = d_accZ[i];
+
+        d_accX[i] = ax;
+        d_accY[i] = ay;
+        d_accZ[i] = az;
+
+        if (branch == kFullKickBranch)
+        {
+            double vx = d_velX[i];
+            double vy = d_velY[i];
+            double vz = d_velZ[i];
+
+            const double dtHalf = 0.5 * timestep;
+            vx += dtHalf * (ax - accX);
+            vy += dtHalf * (ay - accY);
+            vz += dtHalf * (az - accZ);
+
+            if (updateVel)
+            {
+                d_velX[i] = vx;
+                d_velY[i] = vy;
+                d_velZ[i] = vz;
+            }
+        }
+
+        if (!skipSelf)
+        {
+            d_treeStatus->errorCode = 4;   /* tree incest */
+        }
+    }
+}
 #endif /* !NBODY_CUDA_DRIVER_API (device code) */
+
+/* Which force walk to use: the flat per-body walk needs the Morton tree
+ * build (it supplies the sorted-body ranges). NBODY_FORCE_WALK=union
+ * keeps the union walk (developer switch). */
+static int nbCUDAUseFlatWalk(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        const char* e = getenv("NBODY_FORCE_WALK");
+        cached = (e && strcmp(e, "union") == 0) ? 0 : 1;
+    }
+    return cached;
+}
+
+/* Whether this step's force walk will be the flat one: decided by
+ * nbCUDALaunchCellPack (which the host calls for quadrupole runs), and
+ * asked earlier by nbCUDALaunchSort to skip the d_sort copy. */
+static int nbCUDAWillUseFlatWalk(const struct NBodyCUDABuffers* buffers)
+{
+    return nbCUDAUseFlatWalk() && buffers->useQuad && buffers->sortedIdxValid
+        && buffers->d_sortedIdx && buffers->d_flatNodes && buffers->d_quadXX;
+}
+
+/* Build the depth-first node array from this step's tree. */
+static NBodyStatus_int nbCUDALaunchFlatPack(struct NBodyCUDABuffers* buffers, int nNode, int useQuad)
+{
+    const int nbody = buffers->nbody;
+    /* d_flatT (the node index scan) comes with the tree build. */
+    const int block = NBODY_CUDA_BLOCK;
+    const int grid  = (nNode + 1 + block - 1) / block;
+    NB_LAUNCH(nbCUDAFlatPackKernel, grid, block,
+              buffers->d_posX, buffers->d_posY, buffers->d_posZ,
+              buffers->d_masses, buffers->d_critRadii,
+              buffers->d_quadXX, buffers->d_quadXY, buffers->d_quadXZ,
+              buffers->d_quadYY, buffers->d_quadYZ, buffers->d_quadZZ,
+              (const int*) buffers->d_sortedIdx, (const int*) buffers->d_eps2idx,
+              (const int*) buffers->d_flatLo, (const int*) buffers->d_flatHi,
+              (const int*) buffers->d_flatP, (const int*) buffers->d_flatS,
+              (const int*) buffers->d_flatPresent, (const int*) buffers->d_flatT,
+              buffers->d_flatNodes, buffers->d_flatWalk, buffers->d_flatT + nbody + 1,
+              buffers->d_treeStatus, nNode, nbody, useQuad);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+    {
+        fprintf(stderr, NBODY_GPU_TAG " flatPack launch: %s\n", cudaGetErrorString(e));
+        return NBODY_CUDA_ERROR;
+    }
+    buffers->flatValid = 1;
+    return NBODY_CUDA_SUCCESS;
+}
 
 extern "C" NBodyStatus_int nbCUDALaunchForceTree(struct NBodyCUDABuffers* buffers,
                                                  int nbody,
@@ -4732,6 +6451,29 @@ extern "C" NBodyStatus_int nbCUDALaunchForceTree(struct NBodyCUDABuffers* buffer
     if (grid < 1) grid = 1;
 
     const double branch = (double) (int) phase;  /* preserves wire encoding */
+
+    if (buffers->flatValid)
+    {
+        const int fgrid = (nbody + NB_FF_BLOCK - 1) / NB_FF_BLOCK;
+        NB_LAUNCH(nbCUDAForceFlatKernel, fgrid, NB_FF_BLOCK,
+                  buffers->d_posX, buffers->d_posY, buffers->d_posZ,
+                  buffers->d_velX, buffers->d_velY, buffers->d_velZ,
+                  buffers->d_accX, buffers->d_accY, buffers->d_accZ,
+                  (const int*) buffers->d_sortedIdx, (const int*) buffers->d_eps2idx,
+                  (const struct NBFlatNode*) buffers->d_flatNodes,
+                  (const struct NBFlatWalk*) buffers->d_flatWalk,
+                  (const int*) buffers->d_flatT,
+                  buffers->d_treeStatus, nbody,
+                  buffers->d_eps2, buffers->eps2Size, buffers->eps2Min,
+                  timestep, useQuad, updateVel, branch);
+        cudaError_t fe = cudaGetLastError();
+        if (fe != cudaSuccess)
+        {
+            fprintf(stderr, NBODY_GPU_TAG " forceFlat launch: %s\n", cudaGetErrorString(fe));
+            return NBODY_CUDA_ERROR;
+        }
+        return NBODY_CUDA_SUCCESS;
+    }
 
     /* Per-thread interaction lists: the walk records up to ilistCap
      * accepted nodes per lane before the warp evaluates them. Bigger

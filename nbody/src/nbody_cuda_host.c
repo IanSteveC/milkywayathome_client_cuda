@@ -641,6 +641,65 @@ static mwvector nbCUDAShiftByLMC(const NBodyState* st, size_t idx)
     return zero;
 }
 
+/* Developer profiling (NBODY_GPU_PROFILE=1): each timed section ends with
+ * a device synchronize, so the time is that kernel's GPU time and the step
+ * no longer overlaps anything. Totals are printed at the end of the run.
+ * Not a user switch; results are unaffected. */
+extern void nbCUDAProfileSync(void);
+#define NB_PROF_MAX 24
+static const char* nbProfName[NB_PROF_MAX];
+static double nbProfSum[NB_PROF_MAX];
+static long   nbProfCnt[NB_PROF_MAX];
+static double nbProfMax[NB_PROF_MAX];
+static long   nbProfStep = 0;
+static const struct NBodyCUDABuffers* nbProfBuffers = NULL;
+extern void nbCUDADumpStall(const struct NBodyCUDABuffers* buffers, int quad);
+static int    nbProfN = 0;
+static double nbProfNow(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+static void nbProfAdd(const char* name, double t0)
+{
+    int i;
+    nbCUDAProfileSync();
+    const double dt = nbProfNow() - t0;
+    for (i = 0; i < nbProfN; ++i) if (nbProfName[i] == name || !strcmp(nbProfName[i], name)) break;
+    if (i == nbProfN) { if (nbProfN == NB_PROF_MAX) return; nbProfName[nbProfN++] = name; }
+    nbProfSum[i] += dt; nbProfCnt[i]++;
+    if (dt > nbProfMax[i]) nbProfMax[i] = dt;
+    if (dt > 2000.0)   /* far beyond any legitimate section; say so at once */
+    {
+        fprintf(stderr, "[gpu-prof] SLOW section %s at step %ld: %.0f ms\n", name, nbProfStep, dt);
+        if (nbProfBuffers && !strcmp(name, "summarization")) nbCUDADumpStall(nbProfBuffers, 0);
+        if (nbProfBuffers && !strcmp(name, "quadMoments"))   nbCUDADumpStall(nbProfBuffers, 1);
+    }
+    else
+    {
+        /* NBODY_GPU_DUMP_STEP=n: run the dump on a healthy step n (checks the dump itself). */
+        static long dumpStep = -2;
+        if (dumpStep == -2) { const char* e = getenv("NBODY_GPU_DUMP_STEP"); dumpStep = e ? atol(e) : -1; }
+        if (dumpStep == nbProfStep && nbProfBuffers)
+        {
+            if (!strcmp(name, "summarization")) nbCUDADumpStall(nbProfBuffers, 0);
+            if (!strcmp(name, "quadMoments"))   nbCUDADumpStall(nbProfBuffers, 1);
+            if (!strcmp(name, "summarizationClear")) nbCUDADumpStall(nbProfBuffers, 0);
+        }
+    }
+}
+static void nbProfReport(void)
+{
+    int i; double tot = 0.0;
+    if (nbProfN == 0) return;
+    for (i = 0; i < nbProfN; ++i) tot += nbProfSum[i];
+    for (i = 0; i < nbProfN; ++i)
+        fprintf(stderr, "[gpu-prof] %-24s %10.1f ms total  %8.4f ms/call  %5.1f%%  (%ld calls, longest %.1f ms)\n",
+                nbProfName[i], nbProfSum[i], nbProfSum[i] / (double) nbProfCnt[i], 100.0 * nbProfSum[i] / tot, nbProfCnt[i], nbProfMax[i]);
+    fprintf(stderr, "[gpu-prof] %-24s %10.1f ms total\n", "sum of sections", tot);
+}
+
 /* nbStepSystemCUDA: orchestrate one timestep on GPU. Mirrors the
  * CPU nbStepSystemPlain pattern (kick-drift-force-kick) with the
  * LMC body integrated on CPU and dwarf-body forces on GPU. */
@@ -676,8 +735,17 @@ NBodyStatus_int nbStepSystemCUDA(const NBodyCtx* ctx, NBodyState* st)
      * timing in steady-state. */
     /* Per-kernel timing diagnostics — disabled in production (was used to
      * identify slow kernels in the useQuad path during the bring-up). */
-    #define KSTART(name) ((void) 0)
-    #define KEND(name)   ((void) 0)
+    #define KSTART(name) do { if (nbProfOn) nbProfT0 = nbProfNow(); } while (0)
+    #define KEND(name)   do { if (nbProfOn) nbProfAdd(name, nbProfT0); } while (0)
+    static int nbProfOn = -1;
+    double nbProfT0 = 0.0;
+    if (nbProfOn < 0)
+    {
+        const char* e = getenv("NBODY_GPU_PROFILE");
+        nbProfOn = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    nbProfStep = (long) st->step;
+    nbProfBuffers = st->cudaBuffers;
 
     /* === Phase 1: first half-kick + drift on dwarf bodies (GPU).
      * Uses the OLD acc populated by the previous step's force pass
@@ -947,6 +1015,16 @@ NBodyStatus_int nbRunSystemCUDA(const NBodyCtx* ctx, NBodyState* st, const void*
                 mw_printf(NBODY_GPU_TAG " step %d: checkpoint marshal failed\n", (int) st->step);
                 return NBODY_ERROR;
             }
+            {
+                /* Do not checkpoint a run whose kernels had to cut a loop
+                 * short (see the loop guards in nbody_cuda.cu). */
+                const int errorCode = nbCUDABuffersGetErrorCode(st->cudaBuffers);
+                if (errorCode >= 6 && errorCode <= 8)
+                {
+                    mw_printf(NBODY_GPU_TAG " step %d: a GPU kernel loop was cut short (errorCode %d)\n", (int) st->step, errorCode);
+                    return NBODY_ERROR;
+                }
+            }
             if (nbWriteCheckpoint(ctx, st))
             {
                 mw_printf(NBODY_GPU_TAG " step %d: checkpoint write failed\n", (int) st->step);
@@ -985,6 +1063,8 @@ NBodyStatus_int nbRunSystemCUDA(const NBodyCtx* ctx, NBodyState* st, const void*
         return NBODY_ERROR;
     }
 
+    nbProfReport();
+
     /* Diagnostic: cumulative max tree depth + tree-build errorCode
      * across the run (neither is cleared between steps). errorCode=1
      * means the MAXDEPTH-overflow branch fired and bodies were DROPPED
@@ -996,6 +1076,11 @@ NBodyStatus_int nbRunSystemCUDA(const NBodyCtx* ctx, NBodyState* st, const void*
         fprintf(stderr, NBODY_GPU_TAG " cumulative maxDepth=%d errorCode=%d%s\n",
                 maxDepth, errorCode,
                 errorCode == 1 ? " (MAXDEPTH overflow: bodies dropped!)" : "");
+        if (errorCode >= 6 && errorCode <= 8)
+        {
+            mw_printf(NBODY_GPU_TAG " a GPU kernel loop was cut short (errorCode %d): the result is not valid\n", errorCode);
+            return NBODY_ERROR;
+        }
     }
 
     return NBODY_SUCCESS;

@@ -203,16 +203,18 @@ size_t nbWinRadixSortQueryTemp(int nbody);
 CUresult nbWinRadixSortPairs(void* d_keys_in, void* d_keys_out,
                              void* d_vals_in, void* d_vals_out,
                              void* d_temp, size_t tempBytes,
-                             int nbody, CUstream stream);
+                             int nbody, int beginBit, CUstream stream);
 
 #define NB_KERNEL_LIST(X)               \
     X(nbCUDAForceExactKernel)           \
     X(nbCUDABoundingBoxKernel)          \
     X(nbCUDABuildTreeClearKernel)       \
     X(nbCUDAComputeMortonKernel)        \
-    X(nbCUDAMortonFusedKernel)          \
-    X(nbCUDAMortonSwapCountersKernel)   \
+    X(nbCUDAMortonLevelsKernel)         \
     X(nbCUDAMortonSeedRootKernel)       \
+    X(nbCUDAFlatScanKernel)             \
+    X(nbCUDAFlatPackKernel)             \
+    X(nbCUDAForceFlatKernel)            \
     X(nbCUDASummarizationClearKernel)   \
     X(nbCUDASortIdentityKernel)         \
     X(nbCUDASortCopyKernel)             \
@@ -222,6 +224,7 @@ CUresult nbWinRadixSortPairs(void* d_keys_in, void* d_keys_out,
     X(nbCUDABuildTreeKernel)            \
     X(nbCUDASummarizationKernel)        \
     X(nbCUDAQuadMomentsKernel)          \
+    X(nbCUDASummQuadKernel)             \
     X(nbCUDACellPackKernel)             \
     X(nbCUDAForceTreeKernel)            \
     X(nbCUDAExternalPotentialKernel)    \

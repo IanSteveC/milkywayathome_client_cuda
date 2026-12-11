@@ -17,6 +17,7 @@
 
 #include "nbody_hip_shim.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 /* one definition per API entry, initialized null until resolved */
 #define NB_HIP_DEF_PTR(ret, name, params) extern "C" ret (*name) params = 0;
@@ -57,6 +58,16 @@ NB_HIP_API(NB_HIP_DEF_PTR)
 int nbHipLoadRuntime(void) {
     static int state = -1;   /* -1 untried, 0 ok, 1 failed */
     if (state >= 0) return state ? -1 : 0;
+
+    /* One hardware queue for all streams: see nbCUDASelectDevice
+     * (nbody_cuda.cu). Must be in the environment before the runtime
+     * loads; a value already set is left alone. */
+#if defined(_WIN32)
+    if (GetEnvironmentVariableA("GPU_MAX_HW_QUEUES", NULL, 0) == 0)
+        SetEnvironmentVariableA("GPU_MAX_HW_QUEUES", "1");
+#else
+    setenv("GPU_MAX_HW_QUEUES", "1", 0);
+#endif
 
     nb_dl_t h = nb_dlopen_any(NB_HIP_DLLS);
     if (!h) {

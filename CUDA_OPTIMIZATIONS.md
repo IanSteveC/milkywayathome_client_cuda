@@ -422,6 +422,129 @@ sse4, none and the GPU path on the RTX 3080 Ti), test B and the reported
 task. Every Windows exe built before this commit has the fault for
 workunits that load a body file.
 
+## Flat per-body force walk, tree-build rework, A100 tuning (2026-12-10)
+
+Started from a comparison with an OpenCL build of the same application
+that completed more tasks per hour than ours when several tasks shared a
+card. It runs one fully parallel force kernel per step on the GPU and
+everything else on a CPU core. Tasks that share an AMD card run in strict
+turn, kernel by kernel, so GPU time per task is what counts there, and our
+force walk (one shared walk per warp) and our many small kernels cost more
+of it. All results below are bit-identical to the CPU references.
+
+### What changed
+
+- **Flat tree and per-body walk** (`nbCUDAForceFlatKernel`). The Morton
+  build now also produces the tree as a depth-first array (`NBFlatNode`,
+  64 bytes per body, two slots per cell with its six moments). A node is
+  accepted (`idx = next`) or opened (`idx += 2`): no stack, and every body
+  visits only its own nodes. Accepted nodes go to a 16-entry list per
+  thread in shared memory and are evaluated when it fills, in tree order,
+  with the arithmetic of the union walk. `NBODY_FORCE_WALK=union` keeps
+  the old walk (developer switch).
+- **Integer / single-precision opening test.** Positions are also stored
+  as integers and each opening radius as two float bounds
+  (`NBFlatWalk`, 32 bytes). The walk decides with three integer
+  subtractions and a float compare, and runs the FP64 test only when the
+  node is within a few integer units of its opening radius (bounds and
+  proof in the source). Results are unchanged; FP64 is 8 to 25 times
+  slower than FP32 on consumer cards.
+- **Tree build.** Only the top `3 x levels` key bits are sorted, and only
+  as many level launches are issued as the previous step needed (the host
+  checks that the tree ended within them and repeats the build with more
+  otherwise). The seven octant-boundary searches of a cell run side by
+  side, so a cell costs about `log2(range)` load latencies instead of
+  seven times that. The depth-first index scan is two passes over a grid
+  of blocks.
+- **Summarization and quadrupole moments in one launch**
+  (`nbCUDASummQuadKernel`). Both are chains of waits, one tree level at a
+  time; a thread now does both for its cell, so the two chains run through
+  the tree together. Same arithmetic per cell.
+  `NBODY_SUMM_QUAD=separate` keeps the two launches (developer switch).
+- **Launch grid of the waiting kernels** (`nbCUDASpinGrid`): one cell per
+  thread, so a thread only ever waits for cells in its own or an earlier
+  block. Loop guards in the walk and in both waiting loops set
+  errorCode 6/7/8, which stops the run as an error instead of spinning.
+  A step that waits more than a few seconds for the GPU is reported.
+- **AMD: one hardware queue per process** (`GPU_MAX_HW_QUEUES=1`, set by
+  the app before the runtime loads). HIP opens up to four; with one, tasks
+  sharing a card complete about 6% more per hour.
+- **Phase 1 on CUDA:** the per-call copies to and from the device are
+  replaced by direct access to mapped pinned memory when the first calls
+  time it faster (A100: 77 -> 57 us per call).
+
+### Rules learned
+
+- Radeon: a kernel's shared memory must stay at or below 2 KB per wave32
+  wave (4 KB per 64-thread block). Above that, shared memory limits the
+  blocks in flight: the same force kernel takes 12.7 ms per step at
+  4096 bytes, 14.2 at 4608 and 15.1 at 8192 on an RX 9060 XT.
+- Radeon: a kernel whose resident threads wait for a block that has not
+  been dispatched never returns, and one kernel that never returns starves
+  every other process on the card.
+- A100: the force kernel is bound by its FP64 arithmetic (its time is
+  inversely proportional to the SMs it may use; 73% of it is the
+  evaluation loop). Every other kernel of a step is latency: it takes the
+  same time on an eighth of the SMs. So with several tasks under MPS the
+  ceiling is `3600 / (steps x force-kernel time)` tasks per hour, and only
+  the single-task time gains from shorter small kernels.
+
+### Results (one real 1.97 task: 40,000 bodies, 2,417 steps)
+
+Single task, default arguments, wall time:
+
+| GPU | release 0693695b | this commit |
+|---|---|---|
+| A100-class (PG199, 96 SMs) | 16.6 s | 12.2 s |
+| RX 6800 XT | 21.3 s | 18.1 s |
+| RX 9060 XT | 40.6 s | 34.9 s |
+
+Tasks per hour with several tasks on one card, best measured setting, and
+the OpenCL build (its r3 release, 8 GPU slots) on the same host:
+
+| GPU | this commit | setting | OpenCL r3 |
+|---|---|---|---|
+| A100-class | 1,082 | 8 tasks, MPS 80%, `--phase1-gpu=0 --nthreads 2` | 543 |
+| RX 6800 XT | 373.5 | 4 tasks, `--phase1-gpu=0 --nthreads 2` | 283.3 |
+| RX 9060 XT | 161.4 | 4 tasks, `--phase1-gpu=0 --nthreads 2` | 142.7 |
+
+Notes on these numbers:
+- Steady-state rates over 4 to 30 minutes with staggered starts; a batch
+  started all at once reads about 10% lower.
+- With several tasks, body generation on the CPU (`--phase1-gpu=0`) gives
+  the card to the tasks that are stepping. A single task is slower with it.
+- Without MPS the CUDA app does not gain from more tasks unless phase 1
+  is on the CPU (A100, 8 tasks: 196 tasks/h with phase 1 on the GPU, 521
+  with it on the CPU). Under MPS with phase 1 on the GPU, 8 tasks give
+  about 765. The MPS thread percentage matters little between 60 and 100.
+- The OpenCL build needs a CPU core per task and is limited by the CPU on
+  both hosts (a 2016 Xeon for the Radeons, an EPYC 7443P for the A100); it
+  cannot use the GPU under MPS.
+
+### Validation
+
+Task set: three real 1.97 tasks, the two softening test cases, a repeat,
+and a kill-and-resume. All identical to the references with the final
+source on the A100 (CUDA), the RX 6800 XT and the RX 9060 XT (HIP), and
+with the driver-API HIP build on the RX 6800 XT. Soaks with four tasks and
+`--phase1-gpu=0`: RX 9060 XT 2 hours (316 tasks) before the last changes
+and 30 minutes (81 tasks) after, RX 6800 XT 15 minutes (97 tasks) after:
+no wrong result, no stall.
+
+Not done: the Windows apps have not been rebuilt or run with this commit
+(the Windows phase-1 path still copies), and wave64 cards (Radeon VII)
+have not run the flat walk.
+
+### Tried on the A100 and dropped
+
+- Reading the tree through the L1 cache (`__ldg`) in the force kernel:
+  1.362 against 1.363 ms.
+- Other block and list sizes for the force kernel: 64 x 16 is the best
+  one that also holds with several tasks (table in the source).
+- One cell allocation per parent in the tree build: faster top levels,
+  slower large levels, slower overall.
+- One reciprocal for the two divisions by `rSq`: no gain.
+
 ## Build & test recipe
 
 ```bash
@@ -450,6 +573,8 @@ Diagnostic env vars:
 - `NBODY_CUDA_STEP_HEARTBEAT=N` — print steps-per-second every N steps
 - `NBODY_BUILDTREE_MORTON_PROFILE=1` — per-phase timing for the first 5 Morton builds
 - `NBODY_FORCE_ORDER`, `NBODY_FT_ILIST_CAP` — force-step body order and interaction-list size (PR #2)
+- `NBODY_FORCE_WALK=union`, `NBODY_SUMM_QUAD=separate`, `NBODY_MORTON_LEVELS=all` — the previous force walk, two-launch summarization, and full-depth tree build
+- `NBODY_GPU_PROFILE=1` — per-kernel times (a wait after every kernel); `NBODY_MORTON_PROF=1`, `NBODY_P1_PROF=1|2` — parts of the tree build and of a phase-1 GPU call
 - `NBODY_CPU_LINEAR_TREE`, `NBODY_CPU_SIMD` — CPU tree layout and SIMD variant (`--simd` is the CLI form)
 - `NBODY_P1_CPU_BATCH`, `NBODY_P1_SPEC_*`, `NBODY_P1_PREDICT` — phase-1 batching, speculation and path prediction
 
