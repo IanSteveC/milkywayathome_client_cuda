@@ -545,6 +545,51 @@ have not run the flat walk.
   slower large levels, slower overall.
 - One reciprocal for the two divisions by `rSq`: no gain.
 
+## SSE kernel built for SSE2 and selected by auto (issue #4, 2026-12-14)
+
+The 2-lane kernel from PR #3 was named `sse4`, compiled with
+`target("sse4.1")` and only ran when asked for, on a CPU that reports SSE4.1.
+`auto` went avx512, avx2, asimd, none, so an x86-64 CPU without AVX2 got the
+scalar walk. The kernel's source uses SSE2 operations only; the SSE4.1 target
+let the compiler put in 13 `movddup` (SSE3) and one `pinsrq` (SSE4.1), which
+gain nothing.
+
+Change (`nbody_grav_sse.c`, `nbody_grav_simd.c`):
+- The kernel is compiled for the x86-64 baseline (no target attribute,
+  `emmintrin.h`). The linked kernel has no instruction newer than SSE2.
+- It is named `sse2`. `--simd sse4`, `sse4.1` and `sse` still select it.
+- It counts as supported on every x86-64 CPU, and `auto` is now avx512, avx2,
+  sse2 (asimd on AArch64). `none` is no longer a default on x86-64.
+
+Xeon E5-2697A v4, CPU path, 16 threads, 40k-body task (seed 71411865), all
+results identical to the reference:
+
+| Variant | Wall time |
+|---|---|
+| none | 93.6 s |
+| sse4 (release dce71fae, SSE4.1 target) | 84.5 s |
+| sse2 (this change) | 84.5 s (scratch link), 86.5 s (gate run) |
+| avx2 | 79.2 s |
+
+So a CPU without AVX2 gains about 10% here by default (21% on the 7800X3D
+going by the PR #3 table: 59.7 s against 75.7 s). CPUs with AVX2 or AVX-512
+select the same kernel as before.
+
+Under `qemu-x86_64 -cpu Nehalem` (SSE4.2, no AVX) the release app printed
+`SIMD: none`; the new build prints `SIMD: sse2` there and under
+`-cpu Opteron_G1` (SSE2 only) and keeps running. Not run on real pre-AVX2
+hardware, and not on a 32-bit build: the kernels are still x86-64 only.
+
+Gates on the CPU path (Linux, 16 threads), every run identical to its
+reference: `sse2` on the 40k task, two real tasks (seeds 321557821 and
+310897430) and softening tests B and C; `sse4` (alias) and `auto` on B;
+`none` and `avx2` on C; and a kill -9 after the first checkpoint (301 s) with
+resume on the 321557821 task. A BOINC build writes its first CPU-path
+checkpoint after 300 s in a standalone run and ignores `-w`, so a resume test
+has to wait for the file. The two changed files also compile with the MinGW
+toolchain (no instruction newer than SSE2 in the kernel); the Windows exe
+was not rebuilt or run.
+
 ## Build & test recipe
 
 ```bash

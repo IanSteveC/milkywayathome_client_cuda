@@ -37,7 +37,7 @@ typedef enum
     NB_SIMD_ASIMD
 } NBSimdKind;
 
-static const char* const nbSimdNames[] = { "none", "sse4", "avx2", "avx512", "asimd" };
+static const char* const nbSimdNames[] = { "none", "sse2", "avx2", "avx512", "asimd" };
 
 static NBSimdKind nbSimdRequested = NB_SIMD_UNSET;   /* --simd */
 static NBSimdKind nbSimdActive = NB_SIMD_UNSET;      /* resolved */
@@ -51,7 +51,8 @@ static NBSimdKind nbSimdParse(const char* name)
         return NB_SIMD_NONE;
     if (!strcasecmp(name, "neon"))
         return NB_SIMD_ASIMD;
-    if (!strcasecmp(name, "sse") || !strcasecmp(name, "sse4.1"))
+    /* sse4 / sse4.1: the name of this kernel before it was built for SSE2 */
+    if (!strcasecmp(name, "sse") || !strcasecmp(name, "sse4") || !strcasecmp(name, "sse4.1"))
         return NB_SIMD_SSE;
     for (i = 0; i < sizeof(nbSimdNames) / sizeof(nbSimdNames[0]); ++i)
     {
@@ -85,7 +86,7 @@ static int nbSimdSupported(NBSimdKind k)
     switch ((int) k)
     {
         case NB_SIMD_SSE:
-            return __builtin_cpu_supports("sse4.1");
+            return 1;   /* SSE2 is part of the x86-64 baseline */
         case NB_SIMD_AVX2:
             return __builtin_cpu_supports("avx2");
         case NB_SIMD_AVX512:
@@ -104,6 +105,8 @@ static NBSimdKind nbSimdAuto(void)
         return NB_SIMD_AVX512;
     if (nbSimdSupported(NB_SIMD_AVX2))
         return NB_SIMD_AVX2;
+    if (nbSimdSupported(NB_SIMD_SSE))
+        return NB_SIMD_SSE;
     if (nbSimdSupported(NB_SIMD_ASIMD))
         return NB_SIMD_ASIMD;
     return NB_SIMD_NONE;
@@ -114,7 +117,7 @@ int nbSetCPUSimd(const char* name)
     const NBSimdKind k = nbSimdParse(name);
     if (k == NB_SIMD_UNSET)
     {
-        mw_printf("Unknown SIMD variant '%s' (use auto, none, sse4, avx2, avx512 or asimd)\n", name);
+        mw_printf("Unknown SIMD variant '%s' (use auto, none, sse2, avx2, avx512 or asimd)\n", name);
         return 1;
     }
     nbSimdRequested = k;

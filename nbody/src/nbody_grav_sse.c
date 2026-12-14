@@ -15,11 +15,17 @@
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* SSE4.1 group walk: 2 bodies in one __m128d (see nbody_grav_simd.h).
+/* SSE2 group walk: 2 bodies in one __m128d (see nbody_grav_simd.h).
  *
- * Meant for cores with 128-bit vector units (Intel E-cores), where a
- * 256-bit op is split in two: 2 lanes use the full width without the
+ * Only SSE2 is used, which every x86-64 CPU has, so this is what auto
+ * selects when AVX2 is not available (it was first built for SSE4.1 and
+ * named sse4; the compiler's SSE3/SSE4.1 instructions gained nothing).
+ * No target attribute: the file is compiled for the x86-64 baseline.
+ *
+ * Also meant for cores with 128-bit vector units (Intel E-cores), where
+ * a 256-bit op is split in two: 2 lanes use the full width without the
  * split, and two neighbouring bodies' walks diverge less than four.
+ * auto still prefers avx2 there; ask for it with --simd sse2.
  *
  * The two lane positions live in general registers: the next node is
  * min(p0, p1) and each lane's step a scalar select, so the walk's
@@ -35,10 +41,9 @@
 
 #if NB_GRAV_SSE
 
-#include <smmintrin.h>
+#include <emmintrin.h>
 
 /* acc[l] for the nl (1..2) bodies self[0..nl-1]. */
-__attribute__((target("sse4.1")))
 void nbGravityLinearSse(const NBodyCtx* ctx, NBodyState* st, const NBLinTree* t,
                         const int* self, int nl, mwvector* acc)
 {
