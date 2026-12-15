@@ -2755,6 +2755,37 @@ __device__ __forceinline__ unsigned int morton128_octant(const Morton128& m, int
     return (unsigned int) (low_part | hi_part);
 }
 
+/* floor((p + half) / rsize * 2^42), computed EXACTLY, clamped to
+ * [0, 2^42 - 1].
+ *
+ * The CPU tree (nbSubIndex) puts a body in the upper half of a cell
+ * when midpoint <= p, comparing the exact double p with an exactly
+ * representable midpoint. The key must make the same call at every
+ * level. rsize is a power of two, so the division and the scaling are
+ * exact and the only rounding is p + half: when p lies just below a
+ * cell boundary (e.g. p = 21.749999999999996, boundary 21.75), the
+ * rounded sum can land ON the boundary and the body would go to the
+ * upper octant while the CPU puts it in the lower one -- a different
+ * tree, a different force, and a CPU/GPU mismatch on long runs.
+ * Fast2Sum gives the rounding error e exactly (|half| >= |p| inside the
+ * root cell); since |e| <= ulp(sum)/2 is far below one key unit
+ * (rsize * 2^-42), floor(exact) = floor(rounded) - 1 exactly when the
+ * rounded scaled sum is an integer and e < 0. */
+__device__ __forceinline__ unsigned long long nbMortonQuantize(double p, double half, double rsize)
+{
+    const double scale = (double) (1ULL << 42);
+    const unsigned long long MAX_Q = (1ULL << 42) - 1ULL;
+    const double s = p + half;
+    const double e = p - (s - half);
+    double t = s / rsize;
+    if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+    const double qd = t * scale;
+    unsigned long long q = (unsigned long long) qd;
+    if (e < 0.0 && (double) q == qd && q > 0ULL) --q;
+    if (q > MAX_Q) q = MAX_Q;
+    return q;
+}
+
 /* Compute 128-bit Morton code for each body. 42 bits per axis × 3
  * axes = 126 output bits. The code packs interleaved bits of
  * normalised (px, py, pz) ∈ [0,1] so that bodies in the same root
@@ -2805,21 +2836,10 @@ extern "C" __global__ void nbCUDAComputeMortonKernel(
      * encoding (centre body goes to high octant). For t = 1.0 (body
      * at +rsize/2), q = 2^42, clamped to 2^42 - 1, still in high
      * octant. */
-    const double scale = (double) (1ULL << 42);
     const double half = 0.5 * rsize;
-    double tx = (px + half) / rsize;
-    double ty = (py + half) / rsize;
-    double tz = (pz + half) / rsize;
-    if (tx < 0.0) tx = 0.0; else if (tx > 1.0) tx = 1.0;
-    if (ty < 0.0) ty = 0.0; else if (ty > 1.0) ty = 1.0;
-    if (tz < 0.0) tz = 0.0; else if (tz > 1.0) tz = 1.0;
-    unsigned long long qx = (unsigned long long) (tx * scale);
-    unsigned long long qy = (unsigned long long) (ty * scale);
-    unsigned long long qz = (unsigned long long) (tz * scale);
-    const unsigned long long MAX_Q = (1ULL << 42) - 1ULL;
-    if (qx > MAX_Q) qx = MAX_Q;
-    if (qy > MAX_Q) qy = MAX_Q;
-    if (qz > MAX_Q) qz = MAX_Q;
+    const unsigned long long qx = nbMortonQuantize(px, half, rsize);
+    const unsigned long long qy = nbMortonQuantize(py, half, rsize);
+    const unsigned long long qz = nbMortonQuantize(pz, half, rsize);
 
     /* Expand each axis to a 126-bit (lo, hi) pair, then combine via
      * (mx<<2) | (my<<1) | mz across the 128-bit pair. */
